@@ -10,6 +10,8 @@ Steps:
     1. DIM feature extraction + matching, export to COLMAP, pycolmap reconstruction
     2. Triangulation of the check points in <dataset>/markers.xml (Metashape format)
        with the camera poses and intrinsics of the reconstruction
+    3. 7-parameter similarity (rotation, translation, scale) between the triangulated
+       points and <dataset>/gt.txt, and RMSE of the check points after the transformation
 """
 
 import xml.etree.ElementTree as ET
@@ -351,10 +353,127 @@ def triangulate_markers(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Similarity transformation and accuracy evaluation
+# ---------------------------------------------------------------------------
+
+
+def read_points_txt(path: Path) -> dict:
+    """Read 'label,X,Y,Z[,...]' files (lines starting with '#' are skipped)."""
+    pts = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            v = [c.strip() for c in line.split(",")]
+            pts[v[0]] = np.array([float(v[1]), float(v[2]), float(v[3])])
+    return pts
+
+
+def estimate_similarity(src: np.ndarray, dst: np.ndarray):
+    """Least-squares similarity dst ~= s * R @ src + t (Umeyama, 1991).
+
+    Args:
+        src, dst: (N, 3) corresponding points, N >= 3 and not collinear.
+    Returns:
+        s (float), R (3x3), t (3,)
+    """
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    mu_src, mu_dst = src.mean(0), dst.mean(0)
+    src_c, dst_c = src - mu_src, dst - mu_dst
+
+    cov = dst_c.T @ src_c / len(src)
+    U, D, Vt = np.linalg.svd(cov)
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:  # avoid reflections
+        S[2, 2] = -1
+    R = U @ S @ Vt
+    var_src = (src_c**2).sum() / len(src)
+    s = np.trace(np.diag(D) @ S) / var_src
+    t = mu_dst - s * R @ mu_src
+    return s, R, t
+
+
+def evaluate_against_gt(
+    triangulated_file: Path,
+    gt_file: Path,
+    out_file: Path,
+) -> dict:
+    """Align the triangulated points to the ground truth with a similarity
+    transformation estimated on all common points, and compute the RMSE.
+
+    Writes to out_file the transformation, per-point residuals and RMSE
+    (in ground-truth units).
+    """
+    tri = read_points_txt(triangulated_file)
+    gt = read_points_txt(gt_file)
+    labels = sorted(set(tri) & set(gt), key=lambda x: (len(x), x))
+    if len(labels) < 3:
+        raise ValueError(
+            f"At least 3 common points are needed, found {len(labels)}: {labels}"
+        )
+    missing = sorted(set(gt) - set(tri))
+    if missing:
+        logger.info(f"GT points not triangulated: {missing}")
+
+    src = np.stack([tri[k] for k in labels])
+    dst = np.stack([gt[k] for k in labels])
+    s, R, t = estimate_similarity(src, dst)
+
+    aligned = (s * (R @ src.T)).T + t
+    res = aligned - dst  # residuals (estimated - gt)
+    dist = np.linalg.norm(res, axis=1)
+    rmse_xyz = np.sqrt((res**2).mean(0))
+    rmse_3d = float(np.sqrt((dist**2).mean()))
+
+    out_file = Path(out_file)
+    with open(out_file, "w") as f:
+        f.write("# Similarity transformation: X_gt = s * R @ X_rec + t\n")
+        f.write(f"# n_points: {len(labels)}\n")
+        f.write(f"# scale: {s:.9f}\n")
+        f.write("# R:\n")
+        for row in R:
+            f.write("#   " + " ".join(f"{v: .9f}" for v in row) + "\n")
+        f.write("# t: " + " ".join(f"{v:.6f}" for v in t) + "\n")
+        f.write(
+            f"# RMSE X,Y,Z: {rmse_xyz[0]:.6f},{rmse_xyz[1]:.6f},{rmse_xyz[2]:.6f}\n"
+        )
+        f.write(f"# RMSE 3D: {rmse_3d:.6f}\n")
+        f.write(f"# GT points not triangulated: {','.join(missing) if missing else '-'}\n")
+        f.write("#label,X_aligned,Y_aligned,Z_aligned,dX,dY,dZ,d3D\n")
+        for k, a, r, d in zip(labels, aligned, res, dist):
+            f.write(
+                f"{k},{a[0]:.6f},{a[1]:.6f},{a[2]:.6f},"
+                f"{r[0]:.6f},{r[1]:.6f},{r[2]:.6f},{d:.6f}\n"
+            )
+
+    logger.info(
+        f"Similarity on {len(labels)} points: scale={s:.6f}, "
+        f"RMSE X={rmse_xyz[0]:.4f} Y={rmse_xyz[1]:.4f} Z={rmse_xyz[2]:.4f} "
+        f"3D={rmse_3d:.4f} -> {out_file}"
+    )
+    return {
+        "labels": labels,
+        "scale": s,
+        "R": R,
+        "t": t,
+        "residuals": res,
+        "rmse_xyz": rmse_xyz,
+        "rmse_3d": rmse_3d,
+    }
+
+
 if __name__ == "__main__":
     extract_features()
     triangulate_markers(
         markers_xml=DATASET_DIR / "markers.xml",
         reconstruction_dir=OUTPUT_DIR / "reconstruction",
         out_file=OUTPUT_DIR / "triangulated_markers.txt",
+    )
+    evaluate_against_gt(
+        triangulated_file=OUTPUT_DIR / "triangulated_markers.txt",
+        gt_file=DATASET_DIR / "gt.txt",
+        out_file=OUTPUT_DIR / "gt_evaluation.txt",
     )
