@@ -14,6 +14,10 @@ Steps:
        points and <dataset>/gt.txt (optionally robust, with RANSAC), and RMSE of the check points after the transformation
     4. The similarity is applied to the COLMAP poses, which are saved as ground-truth
        poses in results/<dataset>/ground_truth/gt_poses.txt
+    5. Evaluation (results/<dataset>/evaluation): N_TRIPLETS covisible image triplets
+       that see >= 3 check points are sampled; for each triplet DIM matching +
+       reconstruction is run, the check points are triangulated, the similarity to
+       gt.txt is estimated and the RMSE after the transformation is reported
 """
 
 import xml.etree.ElementTree as ET
@@ -51,6 +55,31 @@ RUN_GT_RECONSTRUCTION = False
 # (ground-truth units, e.g. metres). Outliers are excluded from the final fit and RMSE.
 ROBUST_ALIGNMENT = True
 RANSAC_THRESHOLD = 0.03
+
+# Evaluation on image triplets
+EVAL_DIR = ROOT / "results" / DATASET_DIR.name / "evaluation"
+EVAL_PIPELINE = PIPELINE
+EVAL_STRATEGY = "bruteforce"
+EVAL_QUALITY = QUALITY
+EVAL_TILING = TILING
+N_TRIPLETS = 10
+TRIPLET_SEED = 0
+# A triplet is valid if >= MIN_TRIPLET_COVISIBLE points of the GT sparse reconstruction
+# are seen by all three images, and >= MIN_TRIPLET_CHECKPOINTS check points are observed
+# in >= MIN_CHECKPOINT_VIEWS images of the triplet
+MIN_TRIPLET_COVISIBLE = 100
+MIN_TRIPLET_CHECKPOINTS = 3
+MIN_CHECKPOINT_VIEWS = 2
+# Check points observations: manual projections from markers.xml; in images without a
+# manual projection, the GT check points are reprojected with the GT poses/intrinsics
+# (only points that are inside the image by at least this margin, in pixels)
+REPROJECTION_MARGIN = 20
+# True:  rerun DIM matching + reconstruction for each triplet
+# False: reuse the triplet reconstructions already in EVAL_DIR (metrics recomputed)
+RUN_EVAL_RECONSTRUCTION = True
+# A triplet is flagged as 'degenerate' (e.g. diverged self-calibration) if the mean
+# reprojection error of its triangulated check points exceeds this value (pixels)
+MAX_CHECKPOINT_REPROJ_PX = 5.0
 
 
 def extract_features(
@@ -290,9 +319,13 @@ def triangulate_markers(
     reconstruction_dir: Path,
     out_file: Path,
     min_views: int = 2,
+    observations: dict = None,
 ) -> dict:
     """Triangulate the check points of markers_xml with the reconstruction's
     camera poses and intrinsics, and save them to out_file.
+
+    If observations ({label: {image_stem: (x, y)}}) is given, it is used instead of
+    markers_xml.
 
     Output format (one point per line, comma separated, like gt.txt):
         label,X,Y,Z,n_views,mean_reproj_err_px,max_reproj_err_px
@@ -319,7 +352,9 @@ def triangulate_markers(
             Rt,
         )
 
-    markers = read_metashape_markers(markers_xml)
+    markers = (
+        observations if observations is not None else read_metashape_markers(markers_xml)
+    )
     results = {}
     for label, obs in markers.items():
         obs = {k: v for k, v in obs.items() if k in views}
@@ -694,6 +729,288 @@ def build_ground_truth() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Evaluation on image triplets
+# ---------------------------------------------------------------------------
+
+
+def _load_gt_model():
+    """GT sparse reconstruction (COLMAP frame) used for covisibility and intrinsics."""
+    import pycolmap
+
+    return pycolmap.Reconstruction(_largest_model_dir(OUTPUT_DIR / "reconstruction"))
+
+
+def read_gt_outliers(gt_evaluation_file: Path = OUTPUT_DIR / "gt_evaluation.txt") -> list:
+    """Check points rejected as outliers when the ground truth was estimated."""
+    if not Path(gt_evaluation_file).exists():
+        return []
+    with open(gt_evaluation_file) as f:
+        for line in f:
+            if line.startswith("# outliers:"):
+                v = line.split(":", 1)[1].strip()
+                return [] if v == "-" else [x.strip() for x in v.split(",")]
+    return []
+
+
+def build_checkpoint_observations(out_file: Path = None) -> dict:
+    """Check points image observations for the evaluation.
+
+    - Only check points validated in the GT step are used: in gt.txt, triangulated in
+      the GT reconstruction and not rejected as outliers.
+    - Manual projections from markers.xml are used where available.
+    - In the other registered images, the check points triangulated in the GT
+      reconstruction are projected with its poses and intrinsics; kept if in front of
+      the camera and inside the image by at least REPROJECTION_MARGIN px.
+      Occlusions are not checked.
+
+    Returns {label: {image_stem: (x, y)}}; also saved to out_file
+    (label,image,x,y,source with source = manual | reprojected).
+    """
+    gt = read_points_txt(DATASET_DIR / "gt.txt")
+    triangulated = read_points_txt(OUTPUT_DIR / "triangulated_markers.txt")
+    outliers = set(read_gt_outliers())
+    labels = sorted(
+        (set(gt) & set(triangulated)) - outliers, key=lambda x: (len(x), x)
+    )
+    logger.info(
+        f"Check points used for the evaluation: {labels} "
+        f"(excluded GT outliers: {sorted(outliers) or '-'})"
+    )
+
+    # The check points triangulated in the GT reconstruction are reprojected with the
+    # GT reconstruction poses (same frame): this is consistent with the manual
+    # measurements at sub-pixel level, while reprojecting gt.txt would add the
+    # residuals of the similarity (~1 cm, i.e. several pixels).
+    manual = read_metashape_markers(DATASET_DIR / "markers.xml")
+    rec = _load_gt_model()
+    views = {}
+    for im in rec.images.values():
+        if hasattr(im, "has_pose") and not im.has_pose:
+            continue
+        pose = im.cam_from_world
+        pose = pose() if callable(pose) else pose
+        Rt = np.asarray(pose.matrix(), dtype=np.float64)
+        views[Path(im.name).stem] = (rec.cameras[im.camera_id], Rt[:, :3], Rt[:, 3])
+
+    obs, rows = {}, []
+    for label in labels:
+        obs[label] = {}
+        for name, uv in manual.get(label, {}).items():
+            obs[label][name] = uv
+            rows.append((label, name, uv, "manual"))
+        X = triangulated[label]
+        for stem, (cam, R, t) in sorted(views.items()):
+            if stem in obs[label] or (R @ X + t)[2] <= 0:
+                continue
+            u, v = project_points(cam, R, t, X)[0]
+            m = REPROJECTION_MARGIN
+            if m <= u <= cam.width - m and m <= v <= cam.height - m:
+                obs[label][stem] = (float(u), float(v))
+                rows.append((label, stem, (u, v), "reprojected"))
+
+    if out_file is not None:
+        Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+        with open(out_file, "w") as f:
+            f.write("#label,image,x,y,source\n")
+            for label, name, (u, v), src in rows:
+                f.write(f"{label},{name},{u:.3f},{v:.3f},{src}\n")
+    n_man = sum(r[3] == "manual" for r in rows)
+    logger.info(
+        f"Check point observations: {n_man} manual + {len(rows) - n_man} reprojected"
+    )
+    return obs
+
+
+def select_triplets(observations: dict, out_file: Path) -> list:
+    """Sample N_TRIPLETS covisible image triplets that see enough check points.
+
+    Covisibility = number of GT sparse points whose track contains all three images.
+    Returns a list of dicts {images, n_covisible, checkpoints}.
+    """
+    from collections import Counter
+    from itertools import combinations
+
+    rec = _load_gt_model()
+    stem = {i: Path(im.name).stem for i, im in rec.images.items()}
+    covis = Counter()
+    for p in rec.points3D.values():
+        ids = sorted({e.image_id for e in p.track.elements})
+        for tr in combinations(ids, 3):
+            covis[tr] += 1
+
+    candidates = []
+    for tr, n_cov in covis.items():
+        if n_cov < MIN_TRIPLET_COVISIBLE:
+            continue
+        names = [stem[i] for i in tr]
+        cps = [
+            label
+            for label, o in observations.items()
+            if sum(n in o for n in names) >= MIN_CHECKPOINT_VIEWS
+        ]
+        if len(cps) >= MIN_TRIPLET_CHECKPOINTS:
+            candidates.append(
+                {"images": sorted(names), "n_covisible": n_cov, "checkpoints": cps}
+            )
+    candidates.sort(key=lambda c: c["images"])
+    logger.info(f"Valid triplets: {len(candidates)}")
+    if not candidates:
+        raise RuntimeError("No valid triplet: relax the triplet selection parameters.")
+
+    rng = np.random.default_rng(TRIPLET_SEED)
+    k = min(N_TRIPLETS, len(candidates))
+    if k < N_TRIPLETS:
+        logger.warning(f"Only {k} valid triplets available (requested {N_TRIPLETS})")
+    triplets = [candidates[i] for i in sorted(rng.choice(len(candidates), k, replace=False))]
+
+    Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, "w") as f:
+        f.write("#triplet,img1,img2,img3,n_covisible_points,checkpoints\n")
+        for i, t in enumerate(triplets):
+            f.write(
+                f"{i:02d},{','.join(t['images'])},{t['n_covisible']},"
+                f"{' '.join(t['checkpoints'])}\n"
+            )
+    return triplets
+
+
+def read_triplets(path: Path) -> list:
+    triplets = []
+    with open(path) as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            v = line.strip().split(",")
+            triplets.append(
+                {"images": v[1:4], "n_covisible": int(v[4]), "checkpoints": v[5].split()}
+            )
+    return triplets
+
+
+def run_triplet(idx: int, triplet: dict, observations: dict) -> dict:
+    """DIM matching + reconstruction on one triplet, then check-point evaluation."""
+    import pycolmap
+
+    tdir = EVAL_DIR / f"triplet_{idx:02d}"
+    img_dir = tdir / "images"
+    run_dir = tdir / f"{EVAL_PIPELINE}_{EVAL_STRATEGY}_{EVAL_QUALITY}"
+    result = {"triplet": idx, "images": triplet["images"], "status": "ok"}
+
+    if RUN_EVAL_RECONSTRUCTION:
+        # Images are symlinked, not copied
+        img_dir.mkdir(parents=True, exist_ok=True)
+        for f in img_dir.iterdir():
+            f.unlink()
+        all_imgs = {p.stem: p for p in IMAGE_DIR.iterdir()}
+        for stem in triplet["images"]:
+            (img_dir / all_imgs[stem].name).symlink_to(all_imgs[stem].resolve())
+        try:
+            extract_features(
+                image_dir=img_dir,
+                output_dir=run_dir,
+                pipeline=EVAL_PIPELINE,
+                strategy=EVAL_STRATEGY,
+                quality=EVAL_QUALITY,
+                tiling=EVAL_TILING,
+                camera_options=DATASET_DIR / "cameras.yaml",
+            )
+        except Exception as e:
+            logger.error(f"Triplet {idx}: matching/reconstruction failed: {e}")
+            return {**result, "status": "matching_failed"}
+
+    try:
+        model_dir = _largest_model_dir(run_dir / "reconstruction")
+    except (FileNotFoundError, ValueError):
+        return {**result, "status": "reconstruction_failed"}
+    result["n_registered"] = pycolmap.Reconstruction(model_dir).num_reg_images()
+
+    tri = triangulate_markers(
+        markers_xml=None,
+        reconstruction_dir=run_dir / "reconstruction",
+        out_file=run_dir / "triangulated_markers.txt",
+        observations={k: observations[k] for k in triplet["checkpoints"]},
+    )
+    result["n_checkpoints"] = len(tri)
+    if len(tri) < 3:
+        return {**result, "status": "too_few_checkpoints"}
+    reproj = float(np.mean([r["mean_err"] for r in tri.values()]))
+    result["checkpoint_reproj_px"] = reproj
+    if reproj > MAX_CHECKPOINT_REPROJ_PX:
+        logger.warning(
+            f"Triplet {idx}: check points mean reprojection error {reproj:.1f} px "
+            f"> {MAX_CHECKPOINT_REPROJ_PX} px: reconstruction flagged as degenerate"
+        )
+        result["status"] = "degenerate"
+
+    # No outlier rejection: the RMSE must reflect all check points of the triplet
+    ev = evaluate_against_gt(
+        triangulated_file=run_dir / "triangulated_markers.txt",
+        gt_file=DATASET_DIR / "gt.txt",
+        out_file=run_dir / "gt_evaluation.txt",
+        robust=False,
+    )
+    return {
+        **result,
+        "scale": ev["scale"],
+        "rmse_xyz": ev["rmse_xyz"],
+        "rmse_3d": ev["rmse_3d"],
+    }
+
+
+def run_evaluation() -> list:
+    """Sample triplets, run them and write evaluation/evaluation_summary.txt."""
+    EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    observations = build_checkpoint_observations(EVAL_DIR / "checkpoint_observations.txt")
+
+    triplets_file = EVAL_DIR / "triplets.txt"
+    if not RUN_EVAL_RECONSTRUCTION and triplets_file.exists():
+        triplets = read_triplets(triplets_file)
+        logger.info(f"Reusing {len(triplets)} triplets from {triplets_file}")
+    else:
+        triplets = select_triplets(observations, triplets_file)
+
+    results = []
+    for i, t in enumerate(triplets):
+        logger.info(f"=== Triplet {i:02d}: {t['images']} ===")
+        results.append(run_triplet(i, t, observations))
+
+    summary = EVAL_DIR / "evaluation_summary.txt"
+    with open(summary, "w") as f:
+        f.write(
+            f"# pipeline: {EVAL_PIPELINE}, strategy: {EVAL_STRATEGY}, "
+            f"quality: {EVAL_QUALITY}, tiling: {EVAL_TILING}\n"
+        )
+        f.write("# RMSE after least-squares similarity on all triangulated check points\n")
+        f.write(
+            "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
+            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,status\n"
+        )
+        for r in results:
+            if "rmse_3d" in r:
+                m = (
+                    f"{r['scale']:.6f},{r['rmse_xyz'][0]:.6f},{r['rmse_xyz'][1]:.6f},"
+                    f"{r['rmse_xyz'][2]:.6f},{r['rmse_3d']:.6f}"
+                )
+            else:
+                m = ",,,,"
+            rp = r.get("checkpoint_reproj_px")
+            f.write(
+                f"{r['triplet']:02d},{','.join(r['images'])},"
+                f"{r.get('n_registered', '')},{r.get('n_checkpoints', '')},"
+                f"{'' if rp is None else f'{rp:.3f}'},{m},{r['status']}\n"
+            )
+        ok = [r["rmse_3d"] for r in results if r["status"] == "ok"]
+        f.write(f"# triplets ok: {len(ok)}/{len(results)}\n")
+        if ok:
+            f.write(
+                f"# RMSE 3D on 'ok' triplets: mean {np.mean(ok):.6f}, "
+                f"median {np.median(ok):.6f}, max {np.max(ok):.6f}\n"
+            )
+    logger.info(f"Evaluation summary -> {summary}")
+    return results
+
+
 if __name__ == "__main__":
     if RUN_GT_RECONSTRUCTION:
         extract_features()
@@ -714,3 +1031,5 @@ if __name__ == "__main__":
 
     gt_poses = read_gt_poses(GT_POSES_FILE)
     logger.info(f"Loaded {len(gt_poses)} ground-truth poses")
+
+    run_evaluation()
