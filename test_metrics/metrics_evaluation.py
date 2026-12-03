@@ -64,7 +64,7 @@ EVAL_PIPELINE = PIPELINE
 EVAL_STRATEGY = "bruteforce"
 EVAL_QUALITY = QUALITY
 EVAL_TILING = TILING
-N_TRIPLETS = 10
+N_TRIPLETS = 9  # number of triplets sampled for the evaluation
 TRIPLET_SEED = 0
 # A triplet is valid if >= MIN_TRIPLET_COVISIBLE points of the GT sparse reconstruction
 # are seen by all three images, and >= MIN_TRIPLET_CHECKPOINTS check points are observed
@@ -84,8 +84,8 @@ RUN_EVAL_RECONSTRUCTION = True
 MAX_CHECKPOINT_REPROJ_PX = 5.0
 # IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
 # Translation thresholds are in GT units (metres, from gt_poses.txt).
-ROT_THRESHOLDS_DEG = [0.1, 0.2, 0.5, 1.0, 2.0]
-TRANS_THRESHOLDS_M = [0.02, 0.05, 0.10, 0.20, 0.50]
+ROT_THRESHOLDS_DEG = [0.1, 0.5, 0.1, 0.2, 0.5, 1.0, 2.0]
+TRANS_THRESHOLDS_M = [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50]
 
 
 def extract_features(
@@ -1017,7 +1017,13 @@ def run_triplet(idx: int, triplet: dict, observations: dict) -> dict:
     run_dir = tdir / f"{EVAL_PIPELINE}_{EVAL_STRATEGY}_{EVAL_QUALITY}"
     result = {"triplet": idx, "images": triplet["images"], "status": "ok"}
 
-    if RUN_EVAL_RECONSTRUCTION:
+    # Reuse a previous run only if it was made on the same images (the triplet list
+    # may have been resampled, e.g. after changing N_TRIPLETS)
+    prev = {p.stem for p in img_dir.iterdir()} if img_dir.is_dir() else set()
+    stale = prev != set(triplet["images"]) or not (run_dir / "reconstruction").is_dir()
+    if not RUN_EVAL_RECONSTRUCTION and stale:
+        logger.info(f"Triplet {idx}: no previous run on these images, running DIM")
+    if RUN_EVAL_RECONSTRUCTION or stale:
         # Images are symlinked, not copied
         img_dir.mkdir(parents=True, exist_ok=True)
         for f in img_dir.iterdir():
@@ -1094,10 +1100,18 @@ def run_evaluation() -> list:
     observations = build_checkpoint_observations(EVAL_DIR / "checkpoint_observations.txt")
 
     triplets_file = EVAL_DIR / "triplets.txt"
+    triplets = None
     if not RUN_EVAL_RECONSTRUCTION and triplets_file.exists():
         triplets = read_triplets(triplets_file)
-        logger.info(f"Reusing {len(triplets)} triplets from {triplets_file}")
-    else:
+        if len(triplets) == N_TRIPLETS:
+            logger.info(f"Reusing {len(triplets)} triplets from {triplets_file}")
+        else:
+            logger.info(
+                f"{triplets_file} has {len(triplets)} triplets, N_TRIPLETS={N_TRIPLETS}: "
+                "resampling"
+            )
+            triplets = None
+    if triplets is None:
         triplets = select_triplets(observations, triplets_file)
 
     results = []
@@ -1194,7 +1208,107 @@ def run_evaluation() -> list:
     logger.info(f"Evaluation summary -> {summary}")
 
     plot_ranking(results, EVAL_DIR / "ranking.png")
+    plot_triplet_cameras(triplets, gt_poses, EVAL_DIR / "triplets")
     return results
+
+
+def _rotmat_from_quat(q: np.ndarray) -> np.ndarray:
+    """(qw, qx, qy, qz) -> 3x3 rotation matrix."""
+    w, x, y, z = q / np.linalg.norm(q)
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def plot_triplet_cameras(triplets: list, gt_poses: dict, out_dir: Path) -> None:
+    """One png per triplet: all GT cameras (blue) and the triplet cameras (red).
+
+    Each camera is drawn as its centre plus an arrow along the viewing direction
+    (camera +Z axis in world, i.e. R^T [0, 0, 1]). Left panel: 3D view; right panel:
+    top view (X-Y). GT check points from gt.txt are drawn as context, the ones seen
+    by the triplet are highlighted.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    names = sorted(gt_poses)
+    stem_to_name = {Path(n).stem: n for n in names}
+    C = np.array([gt_poses[n]["C"] for n in names])
+    D = np.array([_rotmat_from_quat(gt_poses[n]["q"]).T @ [0, 0, 1] for n in names])
+    gt_pts = read_points_txt(DATASET_DIR / "gt.txt")
+    P = np.array(list(gt_pts.values()))
+
+    # common origin so axis ticks stay readable
+    origin = np.floor(np.vstack([C, P]).min(axis=0))
+    C0, P0 = C - origin, P - origin
+    extent = np.ptp(np.vstack([C0, P0]), axis=0).max()
+    L = 0.08 * extent  # arrow length
+    blue, red = "#257de0", "#ec4646"
+
+    for i, t in enumerate(triplets):
+        sel = [stem_to_name.get(Path(s).stem) for s in t["images"]]
+        mask = np.array([n in sel for n in names])
+        seen = set(t.get("checkpoints", []))
+        pmask = np.array([k in seen for k in gt_pts])
+
+        fig = plt.figure(figsize=(13, 6))
+        ax3 = fig.add_subplot(1, 2, 1, projection="3d")
+        ax2 = fig.add_subplot(1, 2, 2)
+
+        for m, col, lw, z, lab in [
+            (~mask, blue, 1.0, 2, f"cameras ({(~mask).sum()})"),
+            (mask, red, 2.0, 4, "triplet cameras"),
+        ]:
+            c, d = C0[m], D[m]
+            ax3.scatter(*c.T, color=col, s=14 if col == blue else 30, depthshade=False, label=lab)
+            ax3.quiver(*c.T, *(d * L).T, color=col, linewidth=lw, arrow_length_ratio=0.25)
+            ax2.scatter(c[:, 0], c[:, 1], color=col, s=14 if col == blue else 30, zorder=z, label=lab)
+            ax2.quiver(
+                c[:, 0], c[:, 1], d[:, 0] * L, d[:, 1] * L, color=col, angles="xy",
+                scale_units="xy", scale=1, width=0.003 if col == blue else 0.005, zorder=z,
+            )
+
+        for pm, col, lab in [(~pmask, "#9c9c9c", "check points"), (pmask, "#1a1a1a", "check points seen by triplet")]:
+            if pm.any():
+                ax3.scatter(*P0[pm].T, marker="^", color=col, s=25, depthshade=False, label=lab)
+                ax2.scatter(P0[pm, 0], P0[pm, 1], marker="^", color=col, s=25, zorder=3, label=lab)
+
+        for n in np.array(names)[mask]:
+            c = gt_poses[n]["C"] - origin
+            ax2.annotate(Path(n).stem, c[:2], xytext=(4, 4), textcoords="offset points",
+                         color=red, fontsize=8, zorder=5)
+
+        # equal aspect
+        allp = np.vstack([C0, P0])
+        mid = (allp.max(0) + allp.min(0)) / 2
+        r = extent / 2 * 1.1
+        ax3.set_xlim(mid[0] - r, mid[0] + r)
+        ax3.set_ylim(mid[1] - r, mid[1] + r)
+        ax3.set_zlim(mid[2] - r, mid[2] + r)
+        ax3.set_box_aspect((1, 1, 1))
+        ax3.set_xlabel("X [m]"); ax3.set_ylabel("Y [m]"); ax3.set_zlabel("Z [m]")
+        ax3.set_title("3D view")
+        ax2.set_aspect("equal")
+        ax2.grid(color="#e6e6e6", linewidth=0.6)
+        ax2.set_xlabel("X [m]"); ax2.set_ylabel("Y [m]")
+        ax2.set_title("Top view (X-Y)")
+        ax2.legend(loc="best", fontsize=8, frameon=False)
+        fig.suptitle(
+            f"Triplet {i:02d}: {' · '.join(Path(s).stem for s in t['images'])}   "
+            f"(origin = {origin[0]:.0f}, {origin[1]:.0f}, {origin[2]:.0f})",
+            fontsize=11,
+        )
+        fig.tight_layout()
+        fig.savefig(out_dir / f"triplet_{i:02d}.png", dpi=150)
+        plt.close(fig)
+    logger.info(f"Triplet camera plots -> {out_dir}")
 
 
 def plot_ranking(results: list, out_file: Path) -> None:
@@ -1221,12 +1335,12 @@ def plot_ranking(results: list, out_file: Path) -> None:
     # (column title, sort key per triplet: smaller = better)
     metrics = [
         ("RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
-        ("mAA\nrotation", lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
-        ("mAA\ntranslation", lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
         (
             "mAA\nrot. + transl.",
             lambda r: (-r.get("mAA", -INF), get(r, "mean_err_q"), get(r, "mean_err_t")),
         ),
+        ("mAA\nrotation", lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
+        ("mAA\ntranslation", lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
     ]
     ranks = np.zeros((n, len(metrics)), dtype=int)
     for j, (_, key) in enumerate(metrics):
@@ -1249,7 +1363,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
             k += 1
 
     plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
-    fig, ax = plt.subplots(figsize=(10, 0.42 * n + 1.9))
+    fig, ax = plt.subplots(figsize=(15, 0.42 * n + 1.9))
     x = np.arange(len(metrics))
     for xi in x:
         ax.axvline(xi, color=grid, lw=1, zorder=0)
@@ -1278,10 +1392,37 @@ def plot_ranking(results: list, out_file: Path) -> None:
     ax.tick_params(axis="x", length=0, pad=6)
     ax.set_yticks([])
     ax.set_ylim(n + 0.6, 0.4)
-    ax.set_xlim(-0.15, x[-1] + 0.15)
+    # Value table, one row per triplet aligned with its rank in the last column
+    def fmt(r, k, f):
+        v = r.get(k)
+        return "-" if v is None or not np.isfinite(v) else format(v, f)
+
+    table = [
+        ("check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
+        ("RMSE 3D\n[m]", lambda r: fmt(r, "rmse_3d", ".4f")),
+        ("mAA\nrot. + transl.", lambda r: fmt(r, "mAA", ".3f")),
+        ("mAA\nrotation", lambda r: fmt(r, "mAA_q", ".3f")),
+        ("mAA\ntranslation", lambda r: fmt(r, "mAA_t", ".3f")),
+    ]
+    tx0, tdx = x[-1] + 1.1, 0.62  # right edge of the first value column, spacing
+    tcols = tx0 + tdx * np.arange(len(table))
+    for (title, _), cx in zip(table, tcols):
+        ax.text(cx, 0.25, title, ha="right", va="bottom", color=text_primary,
+                fontsize=9, clip_on=False)
+    ax.plot([tx0 - tdx + 0.1, tcols[-1]], [0.35, 0.35], color=grid, lw=1,
+            clip_on=False)
+    for i, r in enumerate(rs):
+        y = ranks[i, -1]
+        if y % 2 == 0:
+            ax.axhspan(y - 0.5, y + 0.5, xmin=0, xmax=1, color="#f5f5f5", zorder=-1,
+                       lw=0)
+        for (_, val), cx in zip(table, tcols):
+            ax.text(cx, y, val(r), ha="right", va="center", color=text_primary,
+                    fontsize=9, family="DejaVu Sans Mono")
+    ax.set_xlim(-0.15, tcols[-1] + 0.05)
     for side in ax.spines.values():
         side.set_visible(False)
-    fig.subplots_adjust(left=0.47, right=0.9, top=1 - 1.25 / fig.get_figheight(),
+    fig.subplots_adjust(left=0.31, right=0.98, top=1 - 1.25 / fig.get_figheight(),
                         bottom=0.45 / fig.get_figheight())
     fig.text(
         0.01, 1 - 0.12 / fig.get_figheight(),
