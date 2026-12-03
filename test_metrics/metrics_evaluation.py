@@ -82,9 +82,16 @@ RUN_EVAL_RECONSTRUCTION = True
 # A triplet is flagged as 'degenerate' (e.g. diverged self-calibration) if the mean
 # reprojection error of its triangulated check points exceeds this value (pixels)
 MAX_CHECKPOINT_REPROJ_PX = 5.0
+# sparse3D metric: GT sparse points (tie points) used as synthetic check points.
+# Kept if seen by >= SPARSE3D_MIN_TRACK cameras of the GT reconstruction (projection
+# inside the image) and mean reprojection error in the GT reconstruction
+# <= SPARSE3D_MAX_REPROJ_PX; used in a triplet if observed by >= MIN_CHECKPOINT_VIEWS
+# of its images.
+SPARSE3D_MIN_TRACK = 5  # min number of GT cameras seeing a synthetic check point
+SPARSE3D_MAX_REPROJ_PX = 1.0
 # IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
 # Translation thresholds are in GT units (metres, from gt_poses.txt).
-ROT_THRESHOLDS_DEG = [0.1, 0.5, 0.1, 0.2, 0.5, 1.0, 2.0]
+ROT_THRESHOLDS_DEG = [0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]
 TRANS_THRESHOLDS_M = [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50]
 
 
@@ -942,6 +949,86 @@ def build_checkpoint_observations(out_file: Path = None) -> dict:
     return obs
 
 
+def read_similarity(path: Path = OUTPUT_DIR / "gt_evaluation.txt"):
+    """Read scale, R, t (X_gt = s * R @ X_rec + t) from a gt_evaluation.txt header."""
+    s, R, t = None, [], None
+    with open(path) as f:
+        lines = f.readlines()
+    for i, line in enumerate(lines):
+        if line.startswith("# scale:"):
+            s = float(line.split(":", 1)[1])
+        elif line.startswith("# R:"):
+            R = [[float(v) for v in lines[i + k].lstrip("#").split()] for k in (1, 2, 3)]
+        elif line.startswith("# t:"):
+            t = np.array(line.split(":", 1)[1].split(), dtype=np.float64)
+    if s is None or len(R) != 3 or t is None:
+        raise ValueError(f"No similarity found in {path}")
+    return s, np.array(R), t
+
+
+def build_sparse3d_checkpoints(points_file: Path, obs_file: Path) -> tuple:
+    """Synthetic check points from the GT sparse point cloud (sparse3D metric).
+
+    The GT reconstruction 3D points are transformed to the GT reference system with
+    the similarity estimated on the real check points (gt_evaluation.txt). Their
+    image observations are synthetic: each point is reprojected (full camera model,
+    distortion included) with the GT reconstruction poses into the images of its
+    track, so the observations are exactly consistent with the 3D positions.
+
+    Saves
+      points_file: id,X,Y,Z,track_length,gt_reproj_err_px   (GT reference system)
+      obs_file:    id,image,x,y
+    Returns (points {id: X}, observations {id: {image_stem: (x, y)}}).
+    """
+    s, R, t = read_similarity()
+    rec = _load_gt_model()
+    views = {}
+    for im_id, im in rec.images.items():
+        if hasattr(im, "has_pose") and not im.has_pose:
+            continue
+        pose = im.cam_from_world
+        pose = pose() if callable(pose) else pose
+        Rt = np.asarray(pose.matrix(), dtype=np.float64)
+        views[im_id] = (Path(im.name).stem, rec.cameras[im.camera_id], Rt[:, :3], Rt[:, 3])
+
+    points, obs = {}, {}
+    pf, of = open(points_file, "w"), open(obs_file, "w")
+    pf.write("# GT sparse points in the GT reference system (X_gt = s * R @ X_rec + t)\n")
+    pf.write(f"# filters: seen by >= {SPARSE3D_MIN_TRACK} cameras, error <= {SPARSE3D_MAX_REPROJ_PX} px\n")
+    pf.write("#id,X,Y,Z,track_length,gt_reproj_err_px\n")
+    of.write("# Synthetic projections of the GT sparse points (GT reconstruction poses)\n")
+    of.write("#id,image,x,y\n")
+    for pid in sorted(rec.points3D):
+        p = rec.points3D[pid]
+        ids = sorted({e.image_id for e in p.track.elements} & set(views))
+        if len(ids) < SPARSE3D_MIN_TRACK or p.error > SPARSE3D_MAX_REPROJ_PX:
+            continue
+        X_rec = np.asarray(p.xyz, dtype=np.float64)
+        o = {}
+        for im_id in ids:
+            stem, cam, Rc, tc = views[im_id]
+            if (Rc @ X_rec + tc)[2] <= 0:
+                continue
+            u, v = project_points(cam, Rc, tc, X_rec)[0]
+            if 0 <= u < cam.width and 0 <= v < cam.height:
+                o[stem] = (float(u), float(v))
+        if len(o) < SPARSE3D_MIN_TRACK:
+            continue
+        label = str(pid)
+        X = s * R @ X_rec + t
+        points[label], obs[label] = X, o
+        pf.write(f"{label},{X[0]:.6f},{X[1]:.6f},{X[2]:.6f},{len(o)},{p.error:.3f}\n")
+        for stem, (u, v) in sorted(o.items()):
+            of.write(f"{label},{stem},{u:.3f},{v:.3f}\n")
+    pf.close()
+    of.close()
+    logger.info(
+        f"sparse3D: {len(points)}/{len(rec.points3D)} GT sparse points, "
+        f"{sum(len(o) for o in obs.values())} synthetic projections -> {points_file}, {obs_file}"
+    )
+    return points, obs
+
+
 def select_triplets(observations: dict, out_file: Path) -> list:
     """Sample N_TRIPLETS covisible image triplets that see enough check points.
 
@@ -1008,7 +1095,7 @@ def read_triplets(path: Path) -> list:
     return triplets
 
 
-def run_triplet(idx: int, triplet: dict, observations: dict) -> dict:
+def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = None) -> dict:
     """DIM matching + reconstruction on one triplet, then check-point evaluation."""
     import pycolmap
 
@@ -1061,6 +1148,38 @@ def run_triplet(idx: int, triplet: dict, observations: dict) -> dict:
         Rt = np.asarray(pose.matrix(), dtype=np.float64)
         result["poses"][Path(im.name).stem] = (Rt[:, :3], Rt[:, 3])
 
+    # sparse3D: same procedure as the check points, on the synthetic GT tie points
+    if sparse3d is not None:
+        sp_points, sp_obs = sparse3d
+        names = set(triplet["images"])
+        sel = {
+            k: {n: uv for n, uv in o.items() if n in names}
+            for k, o in sp_obs.items()
+            if sum(n in o for n in names) >= MIN_CHECKPOINT_VIEWS
+        }
+        sp_gt = run_dir / "sparse3d_gt.txt"
+        with open(sp_gt, "w") as f:
+            f.write("#id,X,Y,Z\n")
+            for k in sel:
+                X = sp_points[k]
+                f.write(f"{k},{X[0]:.6f},{X[1]:.6f},{X[2]:.6f}\n")
+        sp_tri = triangulate_markers(
+            markers_xml=None,
+            reconstruction_dir=run_dir / "reconstruction",
+            out_file=run_dir / "triangulated_sparse3d.txt",
+            observations=sel,
+        )
+        result["n_sparse3d"] = len(sp_tri)
+        if len(sp_tri) >= 3:
+            ev_sp = evaluate_against_gt(
+                triangulated_file=run_dir / "triangulated_sparse3d.txt",
+                gt_file=sp_gt,
+                out_file=run_dir / "sparse3d_evaluation.txt",
+                robust=False,
+            )
+            result["sparse3d_rmse_xyz"] = ev_sp["rmse_xyz"]
+            result["sparse3d_rmse_3d"] = ev_sp["rmse_3d"]
+
     tri = triangulate_markers(
         markers_xml=None,
         reconstruction_dir=run_dir / "reconstruction",
@@ -1098,6 +1217,9 @@ def run_evaluation() -> list:
     """Sample triplets, run them and write evaluation/evaluation_summary.txt."""
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
     observations = build_checkpoint_observations(EVAL_DIR / "checkpoint_observations.txt")
+    sparse3d = build_sparse3d_checkpoints(
+        EVAL_DIR / "sparse3d_points.txt", EVAL_DIR / "sparse3d_observations.txt"
+    )
 
     triplets_file = EVAL_DIR / "triplets.txt"
     triplets = None
@@ -1117,7 +1239,7 @@ def run_evaluation() -> list:
     results = []
     for i, t in enumerate(triplets):
         logger.info(f"=== Triplet {i:02d}: {t['images']} ===")
-        results.append(run_triplet(i, t, observations))
+        results.append(run_triplet(i, t, observations, sparse3d))
 
     # IMC 2023 pose metric
     gt_poses = read_gt_poses(GT_POSES_FILE)
@@ -1157,6 +1279,10 @@ def run_evaluation() -> list:
         )
         f.write("# RMSE after least-squares similarity on all triangulated check points\n")
         f.write(
+            "# sparse3D: same RMSE on the GT sparse points (synthetic check points, "
+            "see sparse3d_points.txt / sparse3d_observations.txt)\n"
+        )
+        f.write(
             "# mAA_q / mAA_t / mAA: IMC 2023 mean average accuracy on the 3 pairs of the "
             "triplet (rotation only / translation only / both), thresholds (deg, m): "
             + " ".join(f"({q:g},{t:g})" for q, t in zip(ROT_THRESHOLDS_DEG, TRANS_THRESHOLDS_M))
@@ -1164,7 +1290,8 @@ def run_evaluation() -> list:
         )
         f.write(
             "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
-            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,mAA_q,mAA_t,mAA,status\n"
+            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,n_sparse3d,sparse3d_rmse_x,"
+            "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,mAA_q,mAA_t,mAA,status\n"
         )
         for r in results:
             if "rmse_3d" in r:
@@ -1174,6 +1301,14 @@ def run_evaluation() -> list:
                 )
             else:
                 m = ",,,,"
+            if "sparse3d_rmse_3d" in r:
+                sx = r["sparse3d_rmse_xyz"]
+                sp = (
+                    f"{r['n_sparse3d']},{sx[0]:.6f},{sx[1]:.6f},{sx[2]:.6f},"
+                    f"{r['sparse3d_rmse_3d']:.6f}"
+                )
+            else:
+                sp = f"{r.get('n_sparse3d', '')},,,,"
             rp = r.get("checkpoint_reproj_px")
             pm = (
                 f"{r['mAA_q']:.3f},{r['mAA_t']:.3f},{r['mAA']:.3f}"
@@ -1183,7 +1318,7 @@ def run_evaluation() -> list:
             f.write(
                 f"{r['triplet']:02d},{','.join(r['images'])},"
                 f"{r.get('n_registered', '')},{r.get('n_checkpoints', '')},"
-                f"{'' if rp is None else f'{rp:.3f}'},{m},{pm},{r['status']}\n"
+                f"{'' if rp is None else f'{rp:.3f}'},{m},{sp},{pm},{r['status']}\n"
             )
         ok = [r["rmse_3d"] for r in results if r["status"] == "ok"]
         f.write(f"# triplets ok: {len(ok)}/{len(results)}\n")
@@ -1191,6 +1326,16 @@ def run_evaluation() -> list:
             f.write(
                 f"# RMSE 3D on 'ok' triplets: mean {np.mean(ok):.6f}, "
                 f"median {np.median(ok):.6f}, max {np.max(ok):.6f}\n"
+            )
+        ok_sp = [
+            r["sparse3d_rmse_3d"]
+            for r in results
+            if r["status"] == "ok" and "sparse3d_rmse_3d" in r
+        ]
+        if ok_sp:
+            f.write(
+                f"# sparse3D RMSE 3D on 'ok' triplets: mean {np.mean(ok_sp):.6f}, "
+                f"median {np.median(ok_sp):.6f}, max {np.max(ok_sp):.6f}\n"
             )
         f.write(
             f"# IMC 2023 pose metric, all triplets ({len(all_q)} pairs), "
@@ -1335,6 +1480,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
     # (column title, sort key per triplet: smaller = better)
     metrics = [
         ("RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
+        ("RMSE 3D\nsparse3D", lambda r: (get(r, "sparse3d_rmse_3d"),)),
         (
             "mAA\nrot. + transl.",
             lambda r: (-r.get("mAA", -INF), get(r, "mean_err_q"), get(r, "mean_err_t")),
@@ -1363,7 +1509,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
             k += 1
 
     plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
-    fig, ax = plt.subplots(figsize=(15, 0.42 * n + 1.9))
+    fig, ax = plt.subplots(figsize=(19, 0.42 * n + 1.9))
     x = np.arange(len(metrics))
     for xi in x:
         ax.axvline(xi, color=grid, lw=1, zorder=0)
@@ -1400,11 +1546,13 @@ def plot_ranking(results: list, out_file: Path) -> None:
     table = [
         ("check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
         ("RMSE 3D\n[m]", lambda r: fmt(r, "rmse_3d", ".4f")),
+        ("sparse3D\npoints", lambda r: str(r.get("n_sparse3d", "-"))),
+        ("sparse3D\nRMSE [m]", lambda r: fmt(r, "sparse3d_rmse_3d", ".4f")),
         ("mAA\nrot. + transl.", lambda r: fmt(r, "mAA", ".3f")),
         ("mAA\nrotation", lambda r: fmt(r, "mAA_q", ".3f")),
         ("mAA\ntranslation", lambda r: fmt(r, "mAA_t", ".3f")),
     ]
-    tx0, tdx = x[-1] + 1.1, 0.62  # right edge of the first value column, spacing
+    tx0, tdx = x[-1] + 1.1, 0.68  # right edge of the first value column, spacing
     tcols = tx0 + tdx * np.arange(len(table))
     for (title, _), cx in zip(table, tcols):
         ax.text(cx, 0.25, title, ha="right", va="bottom", color=text_primary,
@@ -1422,7 +1570,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
     ax.set_xlim(-0.15, tcols[-1] + 0.05)
     for side in ax.spines.values():
         side.set_visible(False)
-    fig.subplots_adjust(left=0.31, right=0.98, top=1 - 1.25 / fig.get_figheight(),
+    fig.subplots_adjust(left=0.245, right=0.985, top=1 - 1.25 / fig.get_figheight(),
                         bottom=0.45 / fig.get_figheight())
     fig.text(
         0.01, 1 - 0.12 / fig.get_figheight(),
