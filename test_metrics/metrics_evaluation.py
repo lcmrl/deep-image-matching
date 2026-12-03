@@ -11,7 +11,9 @@ Steps:
     2. Triangulation of the check points in <dataset>/markers.xml (Metashape format)
        with the camera poses and intrinsics of the reconstruction
     3. 7-parameter similarity (rotation, translation, scale) between the triangulated
-       points and <dataset>/gt.txt, and RMSE of the check points after the transformation
+       points and <dataset>/gt.txt (optionally robust, with RANSAC), and RMSE of the check points after the transformation
+    4. The similarity is applied to the COLMAP poses, which are saved as ground-truth
+       poses in results/<dataset>/ground_truth/gt_poses.txt
 """
 
 import xml.etree.ElementTree as ET
@@ -33,7 +35,22 @@ STRATEGY = "bruteforce"
 QUALITY = "low"
 TILING = "none"
 
-OUTPUT_DIR = ROOT / "results" / DATASET_DIR.name / f"{PIPELINE}_{STRATEGY}_{QUALITY}"
+# Ground truth: reconstruction used to estimate the reference poses + gt_poses.txt
+GT_DIR = ROOT / "results" / DATASET_DIR.name / "ground_truth"
+OUTPUT_DIR = GT_DIR / f"{PIPELINE}_{STRATEGY}_{QUALITY}"
+GT_POSES_FILE = GT_DIR / "gt_poses.txt"
+
+# True:  rerun extraction, matching and reconstruction (OUTPUT_DIR is overwritten), then
+#        re-estimate the ground-truth poses
+# False: reuse the existing ground truth. If GT_POSES_FILE is missing but the
+#        reconstruction exists, the poses are computed from it (no re-matching)
+RUN_GT_RECONSTRUCTION = False
+
+# Robust (RANSAC) estimation of the similarity between triangulated points and gt.txt.
+# A check point is an outlier if its 3D residual after alignment is > RANSAC_THRESHOLD
+# (ground-truth units, e.g. metres). Outliers are excluded from the final fit and RMSE.
+ROBUST_ALIGNMENT = True
+RANSAC_THRESHOLD = 0.03
 
 
 def extract_features(
@@ -396,13 +413,87 @@ def estimate_similarity(src: np.ndarray, dst: np.ndarray):
     return s, R, t
 
 
+def ransac_similarity(
+    src: np.ndarray,
+    dst: np.ndarray,
+    threshold: float,
+    max_iters: int = 2000,
+    seed: int = 0,
+):
+    """RANSAC estimation of the similarity dst ~= s * R @ src + t.
+
+    Minimal samples of 3 points; if the number of possible triplets is <= max_iters
+    all of them are tried (deterministic), otherwise max_iters random triplets.
+    A hypothesis is scored by number of inliers (3D residual <= threshold), ties broken
+    by the sum of squared inlier residuals. The best inlier set is then refined with
+    least squares (Umeyama) until it no longer changes.
+
+    Returns:
+        s, R, t, inlier_mask (bool array)
+    """
+    from itertools import combinations
+    from math import comb
+
+    n = len(src)
+
+    def residuals(s, R, t):
+        return np.linalg.norm((s * (R @ src.T)).T + t - dst, axis=1)
+
+    if comb(n, 3) <= max_iters:
+        samples = combinations(range(n), 3)
+    else:
+        rng = np.random.default_rng(seed)
+        samples = (rng.choice(n, 3, replace=False) for _ in range(max_iters))
+
+    best_mask, best_score = None, (-1, np.inf)
+    scale_ref = np.linalg.norm(src - src.mean(0), axis=1).max()
+    for idx in samples:
+        idx = list(idx)
+        # skip (almost) collinear triplets: the rotation is not defined
+        a, b, c = src[idx]
+        if np.linalg.norm(np.cross(b - a, c - a)) < 1e-6 * scale_ref**2:
+            continue
+        s, R, t = estimate_similarity(src[idx], dst[idx])
+        d = residuals(s, R, t)
+        mask = d <= threshold
+        score = (int(mask.sum()), float((d[mask] ** 2).sum()))
+        if score[0] > best_score[0] or (
+            score[0] == best_score[0] and score[1] < best_score[1]
+        ):
+            best_mask, best_score = mask, score
+
+    if best_mask is None or best_mask.sum() < 3:
+        logger.warning(
+            "RANSAC: fewer than 3 inliers, falling back to all points. "
+            "Check RANSAC_THRESHOLD."
+        )
+        best_mask = np.ones(n, dtype=bool)
+
+    # Local optimization: least-squares refit on the inliers until the set is stable
+    mask = best_mask
+    for _ in range(20):
+        s, R, t = estimate_similarity(src[mask], dst[mask])
+        new_mask = residuals(s, R, t) <= threshold
+        if new_mask.sum() < 3 or np.array_equal(new_mask, mask):
+            break
+        mask = new_mask
+    s, R, t = estimate_similarity(src[mask], dst[mask])
+    return s, R, t, mask
+
+
 def evaluate_against_gt(
     triangulated_file: Path,
     gt_file: Path,
     out_file: Path,
+    robust: bool = ROBUST_ALIGNMENT,
+    threshold: float = RANSAC_THRESHOLD,
 ) -> dict:
     """Align the triangulated points to the ground truth with a similarity
-    transformation estimated on all common points, and compute the RMSE.
+    transformation and compute the RMSE.
+
+    robust=False: least squares on all common points.
+    robust=True:  RANSAC + least squares on the inliers; the RMSE is computed on the
+                  inliers, outliers are reported with their residuals.
 
     Writes to out_file the transformation, per-point residuals and RMSE
     (in ground-truth units).
@@ -414,66 +505,212 @@ def evaluate_against_gt(
         raise ValueError(
             f"At least 3 common points are needed, found {len(labels)}: {labels}"
         )
-    missing = sorted(set(gt) - set(tri))
+    missing = sorted(set(gt) - set(tri), key=lambda x: (len(x), x))
     if missing:
         logger.info(f"GT points not triangulated: {missing}")
 
     src = np.stack([tri[k] for k in labels])
     dst = np.stack([gt[k] for k in labels])
-    s, R, t = estimate_similarity(src, dst)
+
+    # Plain least squares on all points (always computed, for comparison)
+    s_ls, R_ls, t_ls = estimate_similarity(src, dst)
+    d_ls = np.linalg.norm((s_ls * (R_ls @ src.T)).T + t_ls - dst, axis=1)
+    rmse_ls = float(np.sqrt((d_ls**2).mean()))
+
+    if robust:
+        s, R, t, inliers = ransac_similarity(src, dst, threshold)
+    else:
+        s, R, t = s_ls, R_ls, t_ls
+        inliers = np.ones(len(labels), dtype=bool)
+    outliers = [k for k, ok in zip(labels, inliers) if not ok]
 
     aligned = (s * (R @ src.T)).T + t
     res = aligned - dst  # residuals (estimated - gt)
     dist = np.linalg.norm(res, axis=1)
-    rmse_xyz = np.sqrt((res**2).mean(0))
-    rmse_3d = float(np.sqrt((dist**2).mean()))
+    rmse_xyz = np.sqrt((res[inliers] ** 2).mean(0))
+    rmse_3d = float(np.sqrt((dist[inliers] ** 2).mean()))
 
+    method = f"RANSAC (threshold {threshold})" if robust else "least squares"
     out_file = Path(out_file)
     with open(out_file, "w") as f:
         f.write("# Similarity transformation: X_gt = s * R @ X_rec + t\n")
-        f.write(f"# n_points: {len(labels)}\n")
+        f.write(f"# method: {method}\n")
+        f.write(f"# n_points: {len(labels)}, inliers: {int(inliers.sum())}\n")
+        f.write(f"# outliers: {','.join(outliers) if outliers else '-'}\n")
         f.write(f"# scale: {s:.9f}\n")
         f.write("# R:\n")
         for row in R:
             f.write("#   " + " ".join(f"{v: .9f}" for v in row) + "\n")
         f.write("# t: " + " ".join(f"{v:.6f}" for v in t) + "\n")
         f.write(
-            f"# RMSE X,Y,Z: {rmse_xyz[0]:.6f},{rmse_xyz[1]:.6f},{rmse_xyz[2]:.6f}\n"
+            f"# RMSE X,Y,Z (inliers): {rmse_xyz[0]:.6f},{rmse_xyz[1]:.6f},{rmse_xyz[2]:.6f}\n"
         )
-        f.write(f"# RMSE 3D: {rmse_3d:.6f}\n")
+        f.write(f"# RMSE 3D (inliers): {rmse_3d:.6f}\n")
+        f.write(
+            f"# RMSE 3D least squares on all points (no outlier rejection): {rmse_ls:.6f}\n"
+        )
         f.write(f"# GT points not triangulated: {','.join(missing) if missing else '-'}\n")
-        f.write("#label,X_aligned,Y_aligned,Z_aligned,dX,dY,dZ,d3D\n")
-        for k, a, r, d in zip(labels, aligned, res, dist):
+        f.write("#label,X_aligned,Y_aligned,Z_aligned,dX,dY,dZ,d3D,inlier\n")
+        for k, a, r, d, ok in zip(labels, aligned, res, dist, inliers):
             f.write(
                 f"{k},{a[0]:.6f},{a[1]:.6f},{a[2]:.6f},"
-                f"{r[0]:.6f},{r[1]:.6f},{r[2]:.6f},{d:.6f}\n"
+                f"{r[0]:.6f},{r[1]:.6f},{r[2]:.6f},{d:.6f},{int(ok)}\n"
             )
 
+    if outliers:
+        logger.info(
+            "Outliers: "
+            + ", ".join(f"{k} ({dist[labels.index(k)]:.4f})" for k in outliers)
+        )
     logger.info(
-        f"Similarity on {len(labels)} points: scale={s:.6f}, "
-        f"RMSE X={rmse_xyz[0]:.4f} Y={rmse_xyz[1]:.4f} Z={rmse_xyz[2]:.4f} "
-        f"3D={rmse_3d:.4f} -> {out_file}"
+        f"Similarity [{method}] on {int(inliers.sum())}/{len(labels)} points: "
+        f"scale={s:.6f}, RMSE X={rmse_xyz[0]:.4f} Y={rmse_xyz[1]:.4f} "
+        f"Z={rmse_xyz[2]:.4f} 3D={rmse_3d:.4f} (all-points LS: {rmse_ls:.4f}) "
+        f"-> {out_file}"
     )
     return {
         "labels": labels,
+        "inliers": inliers,
+        "outliers": outliers,
         "scale": s,
         "R": R,
         "t": t,
         "residuals": res,
         "rmse_xyz": rmse_xyz,
         "rmse_3d": rmse_3d,
+        "rmse_3d_all_ls": rmse_ls,
     }
 
 
-if __name__ == "__main__":
-    extract_features()
+# ---------------------------------------------------------------------------
+# Ground-truth poses
+# ---------------------------------------------------------------------------
+
+
+def write_gt_poses(
+    reconstruction_dir: Path,
+    scale: float,
+    R: np.ndarray,
+    t: np.ndarray,
+    out_file: Path,
+    reference_cameras: Path = None,
+) -> dict:
+    """Apply the similarity X_gt = scale * R @ X_rec + t to the COLMAP poses and save them.
+
+    For a COLMAP pose x_cam = R_c @ X_rec + t_c the transformed pose is
+        R_c' = R_c @ R.T,   t_c' = scale * t_c - R_c' @ t
+    and the camera center becomes C' = scale * R @ C + t.
+
+    Output format (one image per line, comma separated):
+        image,X,Y,Z,qw,qx,qy,qz
+    X,Y,Z: camera center in the ground-truth reference system.
+    q: rotation world -> camera (COLMAP convention, cam_from_world).
+
+    If reference_cameras (Label,X,Y,Z, e.g. <dataset>/cameras.txt) is given, the camera
+    centers are compared with it as a sanity check.
+    """
+    import pycolmap
+    from scipy.spatial.transform import Rotation
+
+    rec = pycolmap.Reconstruction(_largest_model_dir(reconstruction_dir))
+    poses = {}
+    for image in sorted(rec.images.values(), key=lambda im: im.name):
+        if hasattr(image, "has_pose") and not image.has_pose:
+            continue
+        pose = image.cam_from_world
+        pose = pose() if callable(pose) else pose
+        Rt = np.asarray(pose.matrix(), dtype=np.float64)
+        R_c, t_c = Rt[:, :3], Rt[:, 3]
+        R_new = R_c @ R.T
+        t_new = scale * t_c - R_new @ t
+        C_new = -R_new.T @ t_new
+        poses[image.name] = (R_new, t_new, C_new)
+
+    out_file = Path(out_file)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, "w") as f:
+        f.write("# Ground-truth poses: COLMAP poses transformed with the similarity\n")
+        f.write(f"# scale: {scale:.9f}\n")
+        f.write("#image,X,Y,Z,qw,qx,qy,qz  (X,Y,Z camera center; q = cam_from_world)\n")
+        for name, (R_new, _, C) in poses.items():
+            qx, qy, qz, qw = Rotation.from_matrix(R_new).as_quat()
+            if qw < 0:  # q and -q are the same rotation: keep qw >= 0
+                qx, qy, qz, qw = -qx, -qy, -qz, -qw
+            f.write(
+                f"{name},{C[0]:.6f},{C[1]:.6f},{C[2]:.6f},"
+                f"{qw:.9f},{qx:.9f},{qy:.9f},{qz:.9f}\n"
+            )
+    logger.info(f"Saved {len(poses)} ground-truth poses -> {out_file}")
+
+    if reference_cameras is not None and Path(reference_cameras).exists():
+        ref = read_points_txt(reference_cameras)
+        d = [
+            np.linalg.norm(C - ref[Path(n).name])
+            for n, (_, _, C) in poses.items()
+            if Path(n).name in ref
+        ]
+        if d:
+            logger.info(
+                f"Camera centers vs {Path(reference_cameras).name} ({len(d)} images): "
+                f"RMSE={np.sqrt(np.mean(np.square(d))):.4f}, max={np.max(d):.4f}"
+            )
+    return poses
+
+
+def read_gt_poses(path: Path = GT_POSES_FILE) -> dict:
+    """Read gt_poses.txt -> {image: {"C": (3,), "q": (qw, qx, qy, qz)}}."""
+    poses = {}
+    with open(path) as f:
+        for line in f:
+            if not line.strip() or line.startswith("#"):
+                continue
+            v = line.strip().split(",")
+            poses[v[0]] = {
+                "C": np.array(v[1:4], dtype=np.float64),
+                "q": np.array(v[4:8], dtype=np.float64),
+            }
+    return poses
+
+
+def build_ground_truth() -> None:
+    """Triangulate the check points, align them to gt.txt and write gt_poses.txt."""
     triangulate_markers(
         markers_xml=DATASET_DIR / "markers.xml",
         reconstruction_dir=OUTPUT_DIR / "reconstruction",
         out_file=OUTPUT_DIR / "triangulated_markers.txt",
     )
-    evaluate_against_gt(
+    sim = evaluate_against_gt(
         triangulated_file=OUTPUT_DIR / "triangulated_markers.txt",
         gt_file=DATASET_DIR / "gt.txt",
         out_file=OUTPUT_DIR / "gt_evaluation.txt",
     )
+    write_gt_poses(
+        reconstruction_dir=OUTPUT_DIR / "reconstruction",
+        scale=sim["scale"],
+        R=sim["R"],
+        t=sim["t"],
+        out_file=GT_POSES_FILE,
+        reference_cameras=DATASET_DIR / "cameras.txt",
+    )
+
+
+if __name__ == "__main__":
+    if RUN_GT_RECONSTRUCTION:
+        extract_features()
+        build_ground_truth()
+    elif GT_POSES_FILE.exists():
+        logger.info(f"RUN_GT_RECONSTRUCTION=False: using existing {GT_POSES_FILE}")
+    elif (OUTPUT_DIR / "reconstruction").is_dir():
+        logger.info(
+            f"{GT_POSES_FILE.name} not found: computing it from the existing "
+            f"reconstruction in {OUTPUT_DIR}"
+        )
+        build_ground_truth()
+    else:
+        raise FileNotFoundError(
+            f"No ground truth found in {GT_DIR}. "
+            "Set RUN_GT_RECONSTRUCTION = True to compute it."
+        )
+
+    gt_poses = read_gt_poses(GT_POSES_FILE)
+    logger.info(f"Loaded {len(gt_poses)} ground-truth poses")
