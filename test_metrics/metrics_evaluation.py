@@ -17,7 +17,9 @@ Steps:
     5. Evaluation (results/<dataset>/evaluation): N_TRIPLETS covisible image triplets
        that see >= 3 check points are sampled; for each triplet DIM matching +
        reconstruction is run, the check points are triangulated, the similarity to
-       gt.txt is estimated and the RMSE after the transformation is reported
+       gt.txt is estimated and the RMSE after the transformation is reported.
+       The relative poses of each triplet are also compared with the GT poses with the
+       IMC 2023 metric (rotation / translation errors and mAA)
 """
 
 import xml.etree.ElementTree as ET
@@ -80,6 +82,10 @@ RUN_EVAL_RECONSTRUCTION = True
 # A triplet is flagged as 'degenerate' (e.g. diverged self-calibration) if the mean
 # reprojection error of its triangulated check points exceeds this value (pixels)
 MAX_CHECKPOINT_REPROJ_PX = 5.0
+# IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
+# Translation thresholds are in GT units (metres, from gt_poses.txt).
+ROT_THRESHOLDS_DEG = [0.1, 0.2, 0.5, 1.0, 2.0]
+TRANS_THRESHOLDS_M = [0.02, 0.05, 0.10, 0.20, 0.50]
 
 
 def extract_features(
@@ -730,6 +736,120 @@ def build_ground_truth() -> None:
 
 
 # ---------------------------------------------------------------------------
+# IMC 2023 pose metric
+# Functions copied from test_metrics/imc_notebooks/imc2023-evaluation.ipynb.
+# Only change: np.array(matrix, copy=False) -> np.asarray(matrix) in
+# quaternion_from_matrix, required by NumPy >= 2 (same behaviour).
+# ---------------------------------------------------------------------------
+
+
+def quaternion_from_matrix(matrix):
+    M = np.asarray(matrix, dtype=np.float64)[:4, :4]
+    m00 = M[0, 0]
+    m01 = M[0, 1]
+    m02 = M[0, 2]
+    m10 = M[1, 0]
+    m11 = M[1, 1]
+    m12 = M[1, 2]
+    m20 = M[2, 0]
+    m21 = M[2, 1]
+    m22 = M[2, 2]
+
+    # Symmetric matrix K.
+    K = np.array(
+        [
+            [m00 - m11 - m22, 0.0, 0.0, 0.0],
+            [m01 + m10, m11 - m00 - m22, 0.0, 0.0],
+            [m02 + m20, m12 + m21, m22 - m00 - m11, 0.0],
+            [m21 - m12, m02 - m20, m10 - m01, m00 + m11 + m22],
+        ]
+    )
+    K /= 3.0
+
+    # Quaternion is eigenvector of K that corresponds to largest eigenvalue.
+    w, V = np.linalg.eigh(K)
+    q = V[[3, 0, 1, 2], np.argmax(w)]
+
+    if q[0] < 0.0:
+        np.negative(q, q)
+    return q
+
+
+def evaluate_R_t(R_gt, t_gt, R, t, eps=1e-15):
+    t = t.flatten()
+    t_gt = t_gt.flatten()
+
+    q_gt = quaternion_from_matrix(R_gt)
+    q = quaternion_from_matrix(R)
+    q = q / (np.linalg.norm(q) + eps)
+    q_gt = q_gt / (np.linalg.norm(q_gt) + eps)
+    loss_q = np.maximum(eps, (1.0 - np.sum(q * q_gt) ** 2))
+    err_q = np.arccos(1 - 2 * loss_q)
+
+    GT_SCALE = np.linalg.norm(t_gt)
+    t = GT_SCALE * (t / (np.linalg.norm(t) + eps))
+    err_t = min(np.linalg.norm(t_gt - t), np.linalg.norm(t_gt + t))
+
+    return np.degrees(err_q), err_t
+
+
+def compute_dR_dT(R1, T1, R2, T2):
+    """Given absolute (R, T) pairs for two cameras, compute the relative pose difference, from the first."""
+
+    dR = np.dot(R2, R1.T)
+    dT = T2 - np.dot(dR, T1)
+    return dR, dT
+
+
+def compute_mAA(err_q, err_t, ths_q, ths_t):
+    """Compute the mean average accuracy over a set of thresholds. Additionally returns the metric only over rotation and translation."""
+
+    acc, acc_q, acc_t = [], [], []
+    for th_q, th_t in zip(ths_q, ths_t):
+        cur_acc_q = err_q <= th_q
+        cur_acc_t = err_t <= th_t
+        cur_acc = cur_acc_q & cur_acc_t
+
+        acc.append(cur_acc.astype(np.float32).mean())
+        acc_q.append(cur_acc_q.astype(np.float32).mean())
+        acc_t.append(cur_acc_t.astype(np.float32).mean())
+    return np.array(acc), np.array(acc_q), np.array(acc_t)
+
+
+def triplet_pose_errors(result: dict, gt_poses: dict) -> list:
+    """IMC relative-pose errors for all image pairs of a triplet.
+
+    GT poses: gt_poses.txt (metric), R = cam_from_world, t = -R @ C.
+    Pairs with an unregistered image get infinite errors (counted as failures).
+    Returns [(img_i, img_j, err_q_deg, err_t_m), ...].
+    """
+    from scipy.spatial.transform import Rotation
+
+    gt = {}
+    for name, p in gt_poses.items():
+        qw, qx, qy, qz = p["q"]
+        R = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
+        gt[Path(name).stem] = (R, -R @ p["C"])
+
+    pred = result.get("poses", {})
+    images = sorted(result["images"])
+    errors = []
+    for i in range(len(images)):
+        for j in range(i + 1, len(images)):
+            a, b = images[i], images[j]
+            if a not in gt or b not in gt:
+                continue  # no ground truth for this pair
+            if a not in pred or b not in pred:
+                errors.append((a, b, np.inf, np.inf))
+                continue
+            dR_gt, dT_gt = compute_dR_dT(*gt[a], *gt[b])
+            dR, dT = compute_dR_dT(*pred[a], *pred[b])
+            err_q, err_t = evaluate_R_t(dR_gt, dT_gt, dR, dT)
+            errors.append((a, b, float(err_q), float(err_t)))
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # Evaluation on image triplets
 # ---------------------------------------------------------------------------
 
@@ -923,7 +1043,17 @@ def run_triplet(idx: int, triplet: dict, observations: dict) -> dict:
         model_dir = _largest_model_dir(run_dir / "reconstruction")
     except (FileNotFoundError, ValueError):
         return {**result, "status": "reconstruction_failed"}
-    result["n_registered"] = pycolmap.Reconstruction(model_dir).num_reg_images()
+    rec = pycolmap.Reconstruction(model_dir)
+    result["n_registered"] = rec.num_reg_images()
+    # Estimated poses (cam_from_world, arbitrary scale) for the IMC pose metric
+    result["poses"] = {}
+    for im in rec.images.values():
+        if hasattr(im, "has_pose") and not im.has_pose:
+            continue
+        pose = im.cam_from_world
+        pose = pose() if callable(pose) else pose
+        Rt = np.asarray(pose.matrix(), dtype=np.float64)
+        result["poses"][Path(im.name).stem] = (Rt[:, :3], Rt[:, 3])
 
     tri = triangulate_markers(
         markers_xml=None,
@@ -975,6 +1105,36 @@ def run_evaluation() -> list:
         logger.info(f"=== Triplet {i:02d}: {t['images']} ===")
         results.append(run_triplet(i, t, observations))
 
+    # IMC 2023 pose metric
+    gt_poses = read_gt_poses(GT_POSES_FILE)
+    ths_q, ths_t = np.array(ROT_THRESHOLDS_DEG), np.array(TRANS_THRESHOLDS_M)
+    all_q, all_t = [], []
+    pose_file = EVAL_DIR / "pose_errors.txt"
+    with open(pose_file, "w") as f:
+        f.write("# IMC 2023 relative pose errors (translation rescaled to GT length)\n")
+        f.write("#triplet,img_i,img_j,err_q_deg,err_t_m\n")
+        for r in results:
+            errs = triplet_pose_errors(r, gt_poses)
+            eq = np.array([e[2] for e in errs])
+            et = np.array([e[3] for e in errs])
+            all_q += list(eq)
+            all_t += list(et)
+            for a, b, q, t in errs:
+                f.write(f"{r['triplet']:02d},{a},{b},{q:.6f},{t:.6f}\n")
+            if errs:
+                acc, acc_q, acc_t = compute_mAA(eq, et, ths_q, ths_t)
+                r["mAA_q"] = float(np.mean(acc_q))
+                r["mAA_t"] = float(np.mean(acc_t))
+                r["mAA"] = float(np.mean(acc))
+                r["mean_err_q"] = float(np.mean(eq))
+                r["mean_err_t"] = float(np.mean(et))
+    all_q, all_t = np.array(all_q), np.array(all_t)
+    acc, acc_q, acc_t = compute_mAA(all_q, all_t, ths_q, ths_t)
+    logger.info(
+        f"IMC pose metric on {len(all_q)} pairs: mAA={np.mean(acc):.4f}, "
+        f"mAA_q={np.mean(acc_q):.4f}, mAA_t={np.mean(acc_t):.4f} -> {pose_file}"
+    )
+
     summary = EVAL_DIR / "evaluation_summary.txt"
     with open(summary, "w") as f:
         f.write(
@@ -983,8 +1143,14 @@ def run_evaluation() -> list:
         )
         f.write("# RMSE after least-squares similarity on all triangulated check points\n")
         f.write(
+            "# mAA_q / mAA_t / mAA: IMC 2023 mean average accuracy on the 3 pairs of the "
+            "triplet (rotation only / translation only / both), thresholds (deg, m): "
+            + " ".join(f"({q:g},{t:g})" for q, t in zip(ROT_THRESHOLDS_DEG, TRANS_THRESHOLDS_M))
+            + "\n"
+        )
+        f.write(
             "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
-            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,status\n"
+            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,mAA_q,mAA_t,mAA,status\n"
         )
         for r in results:
             if "rmse_3d" in r:
@@ -995,10 +1161,15 @@ def run_evaluation() -> list:
             else:
                 m = ",,,,"
             rp = r.get("checkpoint_reproj_px")
+            pm = (
+                f"{r['mAA_q']:.3f},{r['mAA_t']:.3f},{r['mAA']:.3f}"
+                if "mAA" in r
+                else ",,"
+            )
             f.write(
                 f"{r['triplet']:02d},{','.join(r['images'])},"
                 f"{r.get('n_registered', '')},{r.get('n_checkpoints', '')},"
-                f"{'' if rp is None else f'{rp:.3f}'},{m},{r['status']}\n"
+                f"{'' if rp is None else f'{rp:.3f}'},{m},{pm},{r['status']}\n"
             )
         ok = [r["rmse_3d"] for r in results if r["status"] == "ok"]
         f.write(f"# triplets ok: {len(ok)}/{len(results)}\n")
@@ -1007,8 +1178,126 @@ def run_evaluation() -> list:
                 f"# RMSE 3D on 'ok' triplets: mean {np.mean(ok):.6f}, "
                 f"median {np.median(ok):.6f}, max {np.max(ok):.6f}\n"
             )
+        f.write(
+            f"# IMC 2023 pose metric, all triplets ({len(all_q)} pairs), "
+            f"thresholds (deg, m): "
+            + " ".join(f"({q:g},{t:g})" for q, t in zip(ths_q, ths_t))
+            + "\n"
+        )
+        f.write("#   accuracy per threshold:   " + " ".join(f"{a:.3f}" for a in acc) + "\n")
+        f.write("#   rotation only:            " + " ".join(f"{a:.3f}" for a in acc_q) + "\n")
+        f.write("#   translation only:         " + " ".join(f"{a:.3f}" for a in acc_t) + "\n")
+        f.write(
+            f"#   mAA={np.mean(acc):.4f}, mAA_q={np.mean(acc_q):.4f}, "
+            f"mAA_t={np.mean(acc_t):.4f}\n"
+        )
     logger.info(f"Evaluation summary -> {summary}")
+
+    plot_ranking(results, EVAL_DIR / "ranking.png")
     return results
+
+
+def plot_ranking(results: list, out_file: Path) -> None:
+    """Bump chart: rank of each triplet under each metric (1 = best).
+
+    Metrics: RMSE 3D (lower is better), mAA rotation, mAA translation, mAA (higher is
+    better). Ties are broken with the underlying mean errors: mAA_q by the mean
+    rotation error, mAA_t by the mean translation error, mAA by the mean rotation
+    then translation error. Triplets without a metric are ranked last.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    INF = np.inf
+    rs = [r for r in results]
+    n = len(rs)
+
+    def get(r, k):
+        v = r.get(k)
+        return INF if v is None or not np.isfinite(v) else v
+
+    # (column title, sort key per triplet: smaller = better)
+    metrics = [
+        ("RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
+        ("mAA\nrotation", lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
+        ("mAA\ntranslation", lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
+        (
+            "mAA\nrot. + transl.",
+            lambda r: (-r.get("mAA", -INF), get(r, "mean_err_q"), get(r, "mean_err_t")),
+        ),
+    ]
+    ranks = np.zeros((n, len(metrics)), dtype=int)
+    for j, (_, key) in enumerate(metrics):
+        order = sorted(range(n), key=lambda i: key(rs[i]) + (rs[i]["triplet"],))
+        for rank, i in enumerate(order, start=1):
+            ranks[i, j] = rank
+
+    # Reference categorical palette (fixed order, colour follows the triplet).
+    # More than 8 'ok' triplets: colours repeat with a dashed line.
+    # Non-ok triplets: neutral grey, dashed.
+    palette = ["#257de0", "#f47230", "#00b894", "#f2a600",
+               "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+    text_primary, text_secondary, grid = "#191919", "#666666", "#e6e6e6"
+    styles, k = [], 0
+    for r in rs:
+        if r["status"] != "ok":
+            styles.append(("#9c9c9c", (0, (4, 2))))
+        else:
+            styles.append((palette[k % 8], "-" if k < 8 else (0, (4, 2))))
+            k += 1
+
+    plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
+    fig, ax = plt.subplots(figsize=(10, 0.42 * n + 1.9))
+    x = np.arange(len(metrics))
+    for xi in x:
+        ax.axvline(xi, color=grid, lw=1, zorder=0)
+
+    def short(r):
+        return " · ".join(im.replace("DSC_", "") for im in r["images"])
+
+    for i, r in enumerate(rs):
+        color, ls = styles[i]
+        ax.plot(x, ranks[i], color=color, ls=ls, lw=2, zorder=2)
+        ax.plot(
+            x, ranks[i], "o", ms=8, mfc="white", mec=color, mew=2, zorder=3
+        )
+        tag = f"T{r['triplet']:02d}"
+        left = f"{ranks[i, 0]:>2d}   {tag}  ({short(r)})"
+        if r["status"] != "ok":
+            left += f"  [{r['status']}]"
+        ax.text(-0.12, ranks[i, 0], left, ha="right", va="center",
+                color=text_primary, fontsize=9)
+        ax.text(x[-1] + 0.12, ranks[i, -1], f"{tag}  {ranks[i, -1]}", ha="left",
+                va="center", color=text_primary, fontsize=9, fontweight="bold")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([m[0] for m in metrics], color=text_primary)
+    ax.xaxis.tick_top()
+    ax.tick_params(axis="x", length=0, pad=6)
+    ax.set_yticks([])
+    ax.set_ylim(n + 0.6, 0.4)
+    ax.set_xlim(-0.15, x[-1] + 0.15)
+    for side in ax.spines.values():
+        side.set_visible(False)
+    fig.subplots_adjust(left=0.47, right=0.9, top=1 - 1.25 / fig.get_figheight(),
+                        bottom=0.45 / fig.get_figheight())
+    fig.text(
+        0.01, 1 - 0.12 / fig.get_figheight(),
+        f"Triplet ranking by metric ({EVAL_PIPELINE}, quality {EVAL_QUALITY})  -  1 = best",
+        color=text_primary, fontsize=11, fontweight="bold", ha="left", va="top",
+    )
+    fig.text(
+        0.01, 0.08 / fig.get_figheight(),
+        "Ties broken by mean pair error (rotation for mAA rotation, translation for "
+        "mAA translation, rotation then translation for mAA).",
+        color=text_secondary, fontsize=7.5, ha="left", va="bottom",
+    )
+    fig.savefig(out_file, dpi=200, facecolor="white")
+    fig.savefig(Path(out_file).with_suffix(".pdf"), facecolor="white")
+    plt.close(fig)
+    logger.info(f"Ranking plot -> {out_file}")
 
 
 if __name__ == "__main__":
