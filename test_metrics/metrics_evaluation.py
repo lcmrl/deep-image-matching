@@ -22,6 +22,7 @@ Steps:
        IMC 2023 metric (rotation / translation errors and mAA)
 """
 
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -33,7 +34,7 @@ from deep_image_matching import logger, timer
 
 # Paths are resolved relative to this file, so the script can be launched from anywhere
 ROOT = Path(__file__).resolve().parent
-DATASET_DIR = ROOT / "Datasets" / "Cyprus"
+DATASET_DIR = ROOT / "Datasets" / "Cyprus" # "Cyprus" "Romania"
 IMAGE_DIR = DATASET_DIR / "images_full_selection"
 
 PIPELINE = "superpoint+lightglue"
@@ -64,7 +65,7 @@ EVAL_PIPELINE = PIPELINE
 EVAL_STRATEGY = "bruteforce"
 EVAL_QUALITY = QUALITY
 EVAL_TILING = TILING
-N_TRIPLETS = 9  # number of triplets sampled for the evaluation
+N_TRIPLETS = 30  # number of triplets sampled for the evaluation
 TRIPLET_SEED = 0
 # A triplet is valid if >= MIN_TRIPLET_COVISIBLE points of the GT sparse reconstruction
 # are seen by all three images, and >= MIN_TRIPLET_CHECKPOINTS check points are observed
@@ -82,17 +83,69 @@ RUN_EVAL_RECONSTRUCTION = True
 # A triplet is flagged as 'degenerate' (e.g. diverged self-calibration) if the mean
 # reprojection error of its triangulated check points exceeds this value (pixels)
 MAX_CHECKPOINT_REPROJ_PX = 5.0
+# Metrics to compute (and show in the summary / ranking plot). Available codes:
+#   "checkpoint_rmse"  RMSE 3D on the real check points (markers.xml + gt.txt)
+#   "sparse3d_median"  median 3D residual on the GT sparse points (sparse3D)
+#   "sparse3d_rmse"    RMSE 3D on the GT sparse points (sparse3D)
+#   "sparse3d_mAA"     mAA of the sparse3D residuals (thresholds from GSD)
+#   "pose_mAA"         IMC 2023 mAA, rotation + translation
+#   "pose_mAA_q"       IMC 2023 mAA, rotation only
+#   "pose_mAA_t"       IMC 2023 mAA, translation only
+# Without "checkpoint_rmse", triplets are selected by covisibility only.
+METRICS = [
+    "checkpoint_rmse",
+    #"sparse3d_median",
+    #"sparse3d_rmse",
+    #"sparse3d_mAA",
+    "pose_mAA",
+    "pose_mAA_q",
+    "pose_mAA_t",
+]
+ALL_METRICS = (
+    "checkpoint_rmse", "sparse3d_median", "sparse3d_rmse", "sparse3d_mAA",
+    "pose_mAA", "pose_mAA_q", "pose_mAA_t",
+)
+
+
+def _use(*codes) -> bool:
+    """True if at least one of the metric codes is selected in METRICS."""
+    unknown = set(METRICS) - set(ALL_METRICS)
+    if unknown:
+        raise ValueError(f"Unknown metric code(s) in METRICS: {sorted(unknown)}")
+    return any(c in METRICS for c in codes)
 # sparse3D metric: GT sparse points (tie points) used as synthetic check points.
 # Kept if seen by >= SPARSE3D_MIN_TRACK cameras of the GT reconstruction (projection
 # inside the image) and mean reprojection error in the GT reconstruction
 # <= SPARSE3D_MAX_REPROJ_PX; used in a triplet if observed by >= MIN_CHECKPOINT_VIEWS
 # of its images.
-SPARSE3D_MIN_TRACK = 5  # min number of GT cameras seeing a synthetic check point
+SPARSE3D_MIN_TRACK = 3  # min number of GT cameras seeing a synthetic check point
 SPARSE3D_MAX_REPROJ_PX = 1.0
 # IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
 # Translation thresholds are in GT units (metres, from gt_poses.txt).
 ROT_THRESHOLDS_DEG = [0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]
 TRANS_THRESHOLDS_M = [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50]
+# sparse3D mAA: mean, over SPARSE3D_N_THRESHOLDS log-spaced thresholds in
+# [GSD / SPARSE3D_TH_BETTER, GSD * SPARSE3D_TH_WORSE], of the fraction of sparse3D
+# points with 3D residual below the threshold (residuals after the least-squares
+# similarity used for sparse3D RMSE)
+GSD = 0.01  # ground sampling distance [m]
+SPARSE3D_N_THRESHOLDS = 10
+SPARSE3D_TH_BETTER = 5  # smallest threshold = GSD / SPARSE3D_TH_BETTER
+SPARSE3D_TH_WORSE = 1000  # largest threshold = GSD * SPARSE3D_TH_WORSE
+
+
+def sparse3d_thresholds() -> np.ndarray:
+    return np.logspace(
+        np.log10(GSD / SPARSE3D_TH_BETTER),
+        np.log10(GSD * SPARSE3D_TH_WORSE),
+        SPARSE3D_N_THRESHOLDS,
+    )
+
+
+def sparse3d_mAA(dist: np.ndarray) -> tuple:
+    """(mAA, accuracy per threshold) of the 3D residuals dist."""
+    acc = np.array([(np.asarray(dist) < th).mean() for th in sparse3d_thresholds()])
+    return float(acc.mean()), acc
 
 
 def extract_features(
@@ -333,6 +386,7 @@ def triangulate_markers(
     out_file: Path,
     min_views: int = 2,
     observations: dict = None,
+    kind: str = "markers",
 ) -> dict:
     """Triangulate the check points of markers_xml with the reconstruction's
     camera poses and intrinsics, and save them to out_file.
@@ -348,7 +402,7 @@ def triangulate_markers(
 
     model_dir = _largest_model_dir(reconstruction_dir)
     rec = pycolmap.Reconstruction(model_dir)
-    logger.info(f"Triangulating markers with model {model_dir}")
+    logger.info(f"Triangulating {kind} with model {model_dir}")
 
     # Image stem -> (camera, R, t, P = [R|t]) for registered images
     views = {}
@@ -413,7 +467,7 @@ def triangulate_markers(
                 f"{r['n_views']},{r['mean_err']:.3f},{r['max_err']:.3f}\n"
             )
     logger.info(
-        f"Triangulated {len(results)}/{len(markers)} markers -> {out_file}"
+        f"Triangulated {len(results)}/{len(markers)} {kind} -> {out_file}"
     )
     return results
 
@@ -424,14 +478,15 @@ def triangulate_markers(
 
 
 def read_points_txt(path: Path) -> dict:
-    """Read 'label,X,Y,Z[,...]' files (lines starting with '#' are skipped)."""
+    """Read 'label,X,Y,Z[,...]' or 'label X Y Z [...]' files ('#' lines are skipped)."""
     pts = {}
     with open(path) as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            v = [c.strip() for c in line.split(",")]
+            # comma or whitespace separated
+            v = [c.strip() for c in line.split(",")] if "," in line else line.split()
             pts[v[0]] = np.array([float(v[1]), float(v[2]), float(v[3])])
     return pts
 
@@ -1046,7 +1101,7 @@ def select_triplets(observations: dict, out_file: Path) -> list:
         for tr in combinations(ids, 3):
             covis[tr] += 1
 
-    candidates = []
+    covisible = []
     for tr, n_cov in covis.items():
         if n_cov < MIN_TRIPLET_COVISIBLE:
             continue
@@ -1056,14 +1111,27 @@ def select_triplets(observations: dict, out_file: Path) -> list:
             for label, o in observations.items()
             if sum(n in o for n in names) >= MIN_CHECKPOINT_VIEWS
         ]
-        if len(cps) >= MIN_TRIPLET_CHECKPOINTS:
-            candidates.append(
-                {"images": sorted(names), "n_covisible": n_cov, "checkpoints": cps}
-            )
-    candidates.sort(key=lambda c: c["images"])
-    logger.info(f"Valid triplets: {len(candidates)}")
+        covisible.append({"images": sorted(names), "n_covisible": n_cov, "checkpoints": cps})
+    min_cp = MIN_TRIPLET_CHECKPOINTS if _use("checkpoint_rmse") else 0
+    candidates = [c for c in covisible if len(c["checkpoints"]) >= min_cp]
+    logger.info(
+        f"Valid triplets: {len(candidates)} (covisible: {len(covisible)}, with >= "
+        f"{min_cp} check points: {len(candidates)})"
+    )
     if not candidates:
-        raise RuntimeError("No valid triplet: relax the triplet selection parameters.")
+        if not covisible:
+            raise RuntimeError(
+                "No covisible triplet: relax MIN_TRIPLET_COVISIBLE."
+            )
+        # Fallback: the check-point RMSE cannot be computed, but the pose (IMC) and
+        # sparse3D metrics only need the GT poses and the GT sparse cloud
+        logger.warning(
+            f"No triplet sees >= {MIN_TRIPLET_CHECKPOINTS} check points: selecting "
+            "triplets by covisibility only (check-point RMSE not available, pose and "
+            "sparse3D metrics still computed)"
+        )
+        candidates = covisible
+    candidates.sort(key=lambda c: c["images"])
 
     rng = np.random.default_rng(TRIPLET_SEED)
     k = min(N_TRIPLETS, len(candidates))
@@ -1168,6 +1236,7 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
             reconstruction_dir=run_dir / "reconstruction",
             out_file=run_dir / "triangulated_sparse3d.txt",
             observations=sel,
+            kind="sparse3D points",
         )
         result["n_sparse3d"] = len(sp_tri)
         if len(sp_tri) >= 3:
@@ -1179,16 +1248,28 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
             )
             result["sparse3d_rmse_xyz"] = ev_sp["rmse_xyz"]
             result["sparse3d_rmse_3d"] = ev_sp["rmse_3d"]
+            result["sparse3d_dist"] = np.linalg.norm(ev_sp["residuals"], axis=1)
+            result["sparse3d_median_3d"] = float(np.median(result["sparse3d_dist"]))
+            result["sparse3d_mAA"], _ = sparse3d_mAA(result["sparse3d_dist"])
 
+    if not _use("checkpoint_rmse"):
+        return result
     tri = triangulate_markers(
         markers_xml=None,
         reconstruction_dir=run_dir / "reconstruction",
         out_file=run_dir / "triangulated_markers.txt",
         observations={k: observations[k] for k in triplet["checkpoints"]},
+        kind="check points",
     )
     result["n_checkpoints"] = len(tri)
     if len(tri) < 3:
-        return {**result, "status": "too_few_checkpoints"}
+        # Not enough check points for a similarity: no check-point RMSE, but the
+        # triplet is still evaluated with the pose and sparse3D metrics
+        logger.warning(
+            f"Triplet {idx}: {len(tri)} check point(s) triangulated, check-point RMSE "
+            "not computed"
+        )
+        return result
     reproj = float(np.mean([r["mean_err"] for r in tri.values()]))
     result["checkpoint_reproj_px"] = reproj
     if reproj > MAX_CHECKPOINT_REPROJ_PX:
@@ -1217,9 +1298,18 @@ def run_evaluation() -> list:
     """Sample triplets, run them and write evaluation/evaluation_summary.txt."""
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
     observations = build_checkpoint_observations(EVAL_DIR / "checkpoint_observations.txt")
-    sparse3d = build_sparse3d_checkpoints(
-        EVAL_DIR / "sparse3d_points.txt", EVAL_DIR / "sparse3d_observations.txt"
-    )
+    logger.info(f"Metrics: {', '.join(m_ for m_ in ALL_METRICS if _use(m_))}")
+    sparse3d = None
+    if _use("sparse3d_median", "sparse3d_rmse", "sparse3d_mAA"):
+        sparse3d = build_sparse3d_checkpoints(
+            EVAL_DIR / "sparse3d_points.txt", EVAL_DIR / "sparse3d_observations.txt"
+        )
+    if _use("sparse3d_mAA"):
+        logger.info(
+            f"sparse3D mAA thresholds (GSD {GSD:g} m, {SPARSE3D_N_THRESHOLDS} log-spaced "
+            f"in [GSD/{SPARSE3D_TH_BETTER:g}, {SPARSE3D_TH_WORSE:g}*GSD]) [m]: "
+            + " ".join(f"{th:.4f}" for th in sparse3d_thresholds())
+        )
 
     triplets_file = EVAL_DIR / "triplets.txt"
     triplets = None
@@ -1246,10 +1336,11 @@ def run_evaluation() -> list:
     ths_q, ths_t = np.array(ROT_THRESHOLDS_DEG), np.array(TRANS_THRESHOLDS_M)
     all_q, all_t = [], []
     pose_file = EVAL_DIR / "pose_errors.txt"
-    with open(pose_file, "w") as f:
+    use_pose = _use("pose_mAA", "pose_mAA_q", "pose_mAA_t")
+    with open(pose_file if use_pose else os.devnull, "w") as f:
         f.write("# IMC 2023 relative pose errors (translation rescaled to GT length)\n")
         f.write("#triplet,img_i,img_j,err_q_deg,err_t_m\n")
-        for r in results:
+        for r in results if use_pose else []:
             errs = triplet_pose_errors(r, gt_poses)
             eq = np.array([e[2] for e in errs])
             et = np.array([e[3] for e in errs])
@@ -1265,11 +1356,12 @@ def run_evaluation() -> list:
                 r["mean_err_q"] = float(np.mean(eq))
                 r["mean_err_t"] = float(np.mean(et))
     all_q, all_t = np.array(all_q), np.array(all_t)
-    acc, acc_q, acc_t = compute_mAA(all_q, all_t, ths_q, ths_t)
-    logger.info(
-        f"IMC pose metric on {len(all_q)} pairs: mAA={np.mean(acc):.4f}, "
-        f"mAA_q={np.mean(acc_q):.4f}, mAA_t={np.mean(acc_t):.4f} -> {pose_file}"
-    )
+    if use_pose and len(all_q):
+        acc, acc_q, acc_t = compute_mAA(all_q, all_t, ths_q, ths_t)
+        logger.info(
+            f"IMC pose metric on {len(all_q)} pairs: mAA={np.mean(acc):.4f}, "
+            f"mAA_q={np.mean(acc_q):.4f}, mAA_t={np.mean(acc_t):.4f} -> {pose_file}"
+        )
 
     summary = EVAL_DIR / "evaluation_summary.txt"
     with open(summary, "w") as f:
@@ -1290,8 +1382,8 @@ def run_evaluation() -> list:
         )
         f.write(
             "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
-            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,n_sparse3d,sparse3d_rmse_x,"
-            "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,mAA_q,mAA_t,mAA,status\n"
+            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,n_sparse3d,sparse3d_median_3d,sparse3d_rmse_x,"
+            "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,sparse3d_mAA,mAA_q,mAA_t,mAA,status\n"
         )
         for r in results:
             if "rmse_3d" in r:
@@ -1304,11 +1396,12 @@ def run_evaluation() -> list:
             if "sparse3d_rmse_3d" in r:
                 sx = r["sparse3d_rmse_xyz"]
                 sp = (
-                    f"{r['n_sparse3d']},{sx[0]:.6f},{sx[1]:.6f},{sx[2]:.6f},"
-                    f"{r['sparse3d_rmse_3d']:.6f}"
+                    f"{r['n_sparse3d']},{r['sparse3d_median_3d']:.6f},"
+                    f"{sx[0]:.6f},{sx[1]:.6f},{sx[2]:.6f},"
+                    f"{r['sparse3d_rmse_3d']:.6f},{r['sparse3d_mAA']:.3f}"
                 )
             else:
-                sp = f"{r.get('n_sparse3d', '')},,,,"
+                sp = f"{r.get('n_sparse3d', '')},,,,,,"
             rp = r.get("checkpoint_reproj_px")
             pm = (
                 f"{r['mAA_q']:.3f},{r['mAA_t']:.3f},{r['mAA']:.3f}"
@@ -1320,8 +1413,9 @@ def run_evaluation() -> list:
                 f"{r.get('n_registered', '')},{r.get('n_checkpoints', '')},"
                 f"{'' if rp is None else f'{rp:.3f}'},{m},{sp},{pm},{r['status']}\n"
             )
-        ok = [r["rmse_3d"] for r in results if r["status"] == "ok"]
-        f.write(f"# triplets ok: {len(ok)}/{len(results)}\n")
+        ok = [r["rmse_3d"] for r in results if r["status"] == "ok" and "rmse_3d" in r]
+        n_ok = sum(r["status"] == "ok" for r in results)
+        f.write(f"# triplets ok: {n_ok}/{len(results)} (with check-point RMSE: {len(ok)})\n")
         if ok:
             f.write(
                 f"# RMSE 3D on 'ok' triplets: mean {np.mean(ok):.6f}, "
@@ -1337,22 +1431,51 @@ def run_evaluation() -> list:
                 f"# sparse3D RMSE 3D on 'ok' triplets: mean {np.mean(ok_sp):.6f}, "
                 f"median {np.median(ok_sp):.6f}, max {np.max(ok_sp):.6f}\n"
             )
-        f.write(
-            f"# IMC 2023 pose metric, all triplets ({len(all_q)} pairs), "
-            f"thresholds (deg, m): "
-            + " ".join(f"({q:g},{t:g})" for q, t in zip(ths_q, ths_t))
-            + "\n"
-        )
-        f.write("#   accuracy per threshold:   " + " ".join(f"{a:.3f}" for a in acc) + "\n")
-        f.write("#   rotation only:            " + " ".join(f"{a:.3f}" for a in acc_q) + "\n")
-        f.write("#   translation only:         " + " ".join(f"{a:.3f}" for a in acc_t) + "\n")
-        f.write(
-            f"#   mAA={np.mean(acc):.4f}, mAA_q={np.mean(acc_q):.4f}, "
-            f"mAA_t={np.mean(acc_t):.4f}\n"
-        )
+        ok_md = [
+            r["sparse3d_median_3d"]
+            for r in results
+            if r["status"] == "ok" and "sparse3d_median_3d" in r
+        ]
+        if ok_md:
+            f.write(
+                f"# sparse3D median 3D on 'ok' triplets: mean {np.mean(ok_md):.6f}, "
+                f"median {np.median(ok_md):.6f}, max {np.max(ok_md):.6f}\n"
+            )
+        all_d = [r["sparse3d_dist"] for r in results if "sparse3d_dist" in r]
+        if all_d:
+            m_all, acc_sp = sparse3d_mAA(np.concatenate(all_d))
+            f.write(
+                f"# sparse3D mAA (GSD {GSD:g} m), thresholds [m]: "
+                + " ".join(f"{th:.4f}" for th in sparse3d_thresholds())
+                + "\n#   accuracy per threshold, all points: "
+                + " ".join(f"{a:.3f}" for a in acc_sp)
+                + f"\n#   mAA all points: {m_all:.4f}, mean over triplets: "
+                f"{np.mean([r['sparse3d_mAA'] for r in results if 'sparse3d_mAA' in r]):.4f}\n"
+            )
+            logger.info(
+                f"sparse3D mAA on {len(np.concatenate(all_d))} points (GSD {GSD:g} m): "
+                f"mAA={m_all:.4f}, accuracy per threshold: "
+                + " ".join(f"{x:.3f}" for x in acc_sp)
+            )
+        if use_pose and len(all_q):
+            f.write(
+                f"# IMC 2023 pose metric, all triplets ({len(all_q)} pairs), "
+                f"thresholds (deg, m): "
+                + " ".join(f"({q:g},{t:g})" for q, t in zip(ths_q, ths_t))
+                + "\n"
+            )
+            f.write("#   accuracy per threshold:   " + " ".join(f"{a:.3f}" for a in acc) + "\n")
+            f.write("#   rotation only:            " + " ".join(f"{a:.3f}" for a in acc_q) + "\n")
+            f.write("#   translation only:         " + " ".join(f"{a:.3f}" for a in acc_t) + "\n")
+            f.write(
+                f"#   mAA={np.mean(acc):.4f}, mAA_q={np.mean(acc_q):.4f}, "
+                f"mAA_t={np.mean(acc_t):.4f}\n"
+            )
+        f.write(f"# metrics computed: {', '.join(m_ for m_ in ALL_METRICS if _use(m_))}\n")
     logger.info(f"Evaluation summary -> {summary}")
 
     plot_ranking(results, EVAL_DIR / "ranking.png")
+    plot_metrics_by_triplet(results, EVAL_DIR / "metrics_by_triplet.png")
     plot_triplet_cameras(triplets, gt_poses, EVAL_DIR / "triplets")
     return results
 
@@ -1456,6 +1579,116 @@ def plot_triplet_cameras(triplets: list, gt_poses: dict, out_dir: Path) -> None:
     logger.info(f"Triplet camera plots -> {out_dir}")
 
 
+def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
+    """Metric values per triplet (x = triplet, one line per metric).
+
+    Two panels sharing the x axis, since the units differ: 3D errors [m] on a log
+    scale (top) and mAA metrics in [0, 1] (bottom). Only metrics in METRICS are drawn.
+    Triplets whose status is not 'ok' are shaded.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # (code, label, result key, colour, marker) - colour follows the metric
+    errors = [
+        ("checkpoint_rmse", "RMSE 3D check points", "rmse_3d", "#257de0", "o"),
+        ("sparse3d_median", "median 3D sparse3D", "sparse3d_median_3d", "#00b894", "s"),
+        ("sparse3d_rmse", "RMSE 3D sparse3D", "sparse3d_rmse_3d", "#f47230", "D"),
+    ]
+    accuracies = [
+        ("sparse3d_mAA", "mAA sparse3D", "sparse3d_mAA", "#6a4ce2", "v"),
+        ("pose_mAA", "mAA rot. + transl.", "mAA", "#ec4647", "o"),
+        ("pose_mAA_q", "mAA rotation", "mAA_q", "#f2a600", "^"),
+        ("pose_mAA_t", "mAA translation", "mAA_t", "#008a17", "s"),
+    ]
+    panels = [
+        (title, [m_ for m_ in group if _use(m_[0])], log)
+        for title, group, log in [
+            ("3D error [m]", errors, True),
+            ("mean average accuracy", accuracies, False),
+        ]
+    ]
+    panels = [pn for pn in panels if pn[1]]
+    if not panels:
+        logger.warning("No metric to plot: metrics_by_triplet plot skipped")
+        return
+
+    text_primary, text_secondary, grid = "#191919", "#666666", "#e6e6e6"
+    n = len(results)
+    x = np.arange(n)
+    plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
+    fig, axes = plt.subplots(
+        len(panels), 1, figsize=(max(8, 0.45 * n + 3), 3.6 * len(panels) + 0.8),
+        sharex=True, squeeze=False,
+    )
+    axes = axes[:, 0]
+    for ax, (title, group, log) in zip(axes, panels):
+        for i, r in enumerate(results):
+            if r["status"] != "ok":
+                ax.axvspan(i - 0.5, i + 0.5, color="#f0f0f0", zorder=0, lw=0)
+        for _, label, key, color, marker in group:
+            y = np.array(
+                [r.get(key, np.nan) if r.get(key) is not None else np.nan for r in results],
+                dtype=float,
+            )
+            if key == "mAA":
+                # often identical to mAA rotation: hollow, larger markers keep it visible
+                ax.plot(x, y, color=color, lw=3.5, marker=marker, ms=13, mfc="white",
+                        mec=color, mew=2, label=label, zorder=2)
+            else:
+                ax.plot(x, y, color=color, lw=2, marker=marker, ms=8, mfc=color,
+                        mec="white", mew=1.5, label=label, zorder=3)
+        if log:
+            # log scale only when values span more than a factor 10
+            vals = np.array(
+                [r.get(m_[2]) for m_ in group for r in results if r.get(m_[2]) is not None],
+                dtype=float,
+            )
+            vals = vals[np.isfinite(vals) & (vals > 0)]
+            if len(vals) and vals.max() / vals.min() > 10:
+                from matplotlib.ticker import FuncFormatter
+
+                ax.set_yscale("log")
+                ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            else:
+                ax.set_ylim(bottom=0)
+        else:
+            ax.set_ylim(-0.03, 1.03)
+        ax.set_ylabel(title, color=text_primary)
+        ax.grid(axis="y", color=grid, lw=0.8, zorder=0)
+        ax.grid(axis="x", visible=False)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color("#9c9c9c")
+        ax.tick_params(colors=text_secondary)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False, fontsize=9)
+
+    labels = []
+    for r in results:
+        lab = f"T{r['triplet']:02d}"
+        if r["status"] != "ok":
+            lab += "*"
+        labels.append(lab)
+    axes[-1].set_xticks(x)
+    axes[-1].set_xticklabels(labels, rotation=90 if n > 15 else 0)
+    axes[-1].set_xlabel("triplet", color=text_primary)
+    axes[-1].set_xlim(-0.6, n - 0.4)
+    fig.suptitle(
+        f"Metrics per triplet ({EVAL_PIPELINE}, quality {EVAL_QUALITY})",
+        x=0.01, ha="left", fontsize=11, fontweight="bold", color=text_primary,
+    )
+    if any(r["status"] != "ok" for r in results):
+        fig.text(0.01, 0.005, "* shaded: triplet status not 'ok' (e.g. degenerate)",
+                 color=text_secondary, fontsize=8, ha="left", va="bottom")
+    fig.tight_layout(rect=(0, 0.02, 1, 0.97))
+    fig.savefig(out_file, dpi=200, facecolor="white")
+    plt.close(fig)
+    logger.info(f"Metrics per triplet plot -> {out_file}")
+
+
 def plot_ranking(results: list, out_file: Path) -> None:
     """Bump chart: rank of each triplet under each metric (1 = best).
 
@@ -1477,17 +1710,31 @@ def plot_ranking(results: list, out_file: Path) -> None:
         v = r.get(k)
         return INF if v is None or not np.isfinite(v) else v
 
-    # (column title, sort key per triplet: smaller = better)
+    # (metric code, column title, sort key per triplet: smaller = better)
     metrics = [
-        ("RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
-        ("RMSE 3D\nsparse3D", lambda r: (get(r, "sparse3d_rmse_3d"),)),
-        (
-            "mAA\nrot. + transl.",
-            lambda r: (-r.get("mAA", -INF), get(r, "mean_err_q"), get(r, "mean_err_t")),
-        ),
-        ("mAA\nrotation", lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
-        ("mAA\ntranslation", lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
+        ("checkpoint_rmse", "RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
+        ("sparse3d_median", "median 3D\nsparse3D",
+         lambda r: (get(r, "sparse3d_median_3d"),)),
+        ("sparse3d_rmse", "RMSE 3D\nsparse3D", lambda r: (get(r, "sparse3d_rmse_3d"),)),
+        ("sparse3d_mAA", "mAA\nsparse3D",
+         lambda r: (-r.get("sparse3d_mAA", -INF), get(r, "sparse3d_rmse_3d"))),
+        ("pose_mAA", "mAA\nrot. + transl.",
+         lambda r: (-r.get("mAA", -INF), get(r, "mean_err_q"), get(r, "mean_err_t"))),
+        ("pose_mAA_q", "mAA\nrotation",
+         lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
+        ("pose_mAA_t", "mAA\ntranslation",
+         lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
     ]
+    # Hide RMSE check points when no triplet has it (e.g. check points too sparse)
+    has_cp_rmse = any("rmse_3d" in r for r in rs)
+    metrics = [
+        (title, key)
+        for code, title, key in metrics
+        if _use(code) and (code != "checkpoint_rmse" or has_cp_rmse)
+    ]
+    if not metrics:
+        logger.warning("No metric to plot: ranking plot skipped")
+        return
     ranks = np.zeros((n, len(metrics)), dtype=int)
     for j, (_, key) in enumerate(metrics):
         order = sorted(range(n), key=lambda i: key(rs[i]) + (rs[i]["triplet"],))
@@ -1508,9 +1755,40 @@ def plot_ranking(results: list, out_file: Path) -> None:
             styles.append((palette[k % 8], "-" if k < 8 else (0, (4, 2))))
             k += 1
 
-    plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
-    fig, ax = plt.subplots(figsize=(19, 0.42 * n + 1.9))
+    # Value table columns (metric code, title, formatter)
+    def fmt(r, k, f):
+        v = r.get(k)
+        return "-" if v is None or not np.isfinite(v) else format(v, f)
+
+    table = [
+        ("checkpoint_rmse", "check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
+        ("checkpoint_rmse", "RMSE 3D\n[m]", lambda r: fmt(r, "rmse_3d", ".4f")),
+        (("sparse3d_median", "sparse3d_rmse", "sparse3d_mAA"), "sparse3D\npoints",
+         lambda r: str(r.get("n_sparse3d", "-"))),
+        ("sparse3d_median", "sparse3D\nmedian [m]",
+         lambda r: fmt(r, "sparse3d_median_3d", ".4f")),
+        ("sparse3d_rmse", "sparse3D\nRMSE [m]", lambda r: fmt(r, "sparse3d_rmse_3d", ".4f")),
+        ("sparse3d_mAA", "sparse3D\nmAA", lambda r: fmt(r, "sparse3d_mAA", ".3f")),
+        ("pose_mAA", "mAA\nrot. + transl.", lambda r: fmt(r, "mAA", ".3f")),
+        ("pose_mAA_q", "mAA\nrotation", lambda r: fmt(r, "mAA_q", ".3f")),
+        ("pose_mAA_t", "mAA\ntranslation", lambda r: fmt(r, "mAA_t", ".3f")),
+    ]
+    table = [
+        (title, val)
+        for code, title, val in table
+        if _use(*([code] if isinstance(code, str) else code))
+        and not (title == "RMSE 3D\n[m]" and not has_cp_rmse)
+    ]
+
+    # Figure width follows the number of columns (~1.5 in per data unit)
     x = np.arange(len(metrics))
+    tx0, tdx = x[-1] + 1.1, 0.68  # right edge of the first value column, spacing
+    tcols = tx0 + tdx * np.arange(len(table))
+    span = (tcols[-1] if len(table) else x[-1] + 0.6) + 0.05 + 0.15
+    left_in, right_in = 4.7, 0.3
+    fig_w = left_in + 1.5 * span + right_in
+    plt.rcParams.update({"font.size": 10, "font.family": "DejaVu Sans"})
+    fig, ax = plt.subplots(figsize=(fig_w, 0.42 * n + 1.9))
     for xi in x:
         ax.axvline(xi, color=grid, lw=1, zorder=0)
 
@@ -1539,26 +1817,12 @@ def plot_ranking(results: list, out_file: Path) -> None:
     ax.set_yticks([])
     ax.set_ylim(n + 0.6, 0.4)
     # Value table, one row per triplet aligned with its rank in the last column
-    def fmt(r, k, f):
-        v = r.get(k)
-        return "-" if v is None or not np.isfinite(v) else format(v, f)
-
-    table = [
-        ("check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
-        ("RMSE 3D\n[m]", lambda r: fmt(r, "rmse_3d", ".4f")),
-        ("sparse3D\npoints", lambda r: str(r.get("n_sparse3d", "-"))),
-        ("sparse3D\nRMSE [m]", lambda r: fmt(r, "sparse3d_rmse_3d", ".4f")),
-        ("mAA\nrot. + transl.", lambda r: fmt(r, "mAA", ".3f")),
-        ("mAA\nrotation", lambda r: fmt(r, "mAA_q", ".3f")),
-        ("mAA\ntranslation", lambda r: fmt(r, "mAA_t", ".3f")),
-    ]
-    tx0, tdx = x[-1] + 1.1, 0.68  # right edge of the first value column, spacing
-    tcols = tx0 + tdx * np.arange(len(table))
     for (title, _), cx in zip(table, tcols):
         ax.text(cx, 0.25, title, ha="right", va="bottom", color=text_primary,
                 fontsize=9, clip_on=False)
-    ax.plot([tx0 - tdx + 0.1, tcols[-1]], [0.35, 0.35], color=grid, lw=1,
-            clip_on=False)
+    if len(table):
+        ax.plot([tx0 - tdx + 0.1, tcols[-1]], [0.35, 0.35], color=grid, lw=1,
+                clip_on=False)
     for i, r in enumerate(rs):
         y = ranks[i, -1]
         if y % 2 == 0:
@@ -1567,22 +1831,36 @@ def plot_ranking(results: list, out_file: Path) -> None:
         for (_, val), cx in zip(table, tcols):
             ax.text(cx, y, val(r), ha="right", va="center", color=text_primary,
                     fontsize=9, family="DejaVu Sans Mono")
-    ax.set_xlim(-0.15, tcols[-1] + 0.05)
+    ax.set_xlim(-0.15, -0.15 + span)
     for side in ax.spines.values():
         side.set_visible(False)
-    fig.subplots_adjust(left=0.245, right=0.985, top=1 - 1.25 / fig.get_figheight(),
+    fig.subplots_adjust(left=left_in / fig_w, right=1 - right_in / fig_w, top=1 - 1.25 / fig.get_figheight(),
                         bottom=0.45 / fig.get_figheight())
     fig.text(
         0.01, 1 - 0.12 / fig.get_figheight(),
         f"Triplet ranking by metric ({EVAL_PIPELINE}, quality {EVAL_QUALITY})  -  1 = best",
         color=text_primary, fontsize=11, fontweight="bold", ha="left", va="top",
     )
-    fig.text(
-        0.01, 0.08 / fig.get_figheight(),
-        "Ties broken by mean pair error (rotation for mAA rotation, translation for "
-        "mAA translation, rotation then translation for mAA).",
-        color=text_secondary, fontsize=7.5, ha="left", va="bottom",
-    )
+    notes = []
+    if _use("pose_mAA", "pose_mAA_q", "pose_mAA_t"):
+        notes.append(
+            "Pose mAA ties broken by mean pair error (rotation for mAA rotation, "
+            "translation for mAA translation, rotation then translation for mAA)."
+        )
+    if _use("sparse3d_mAA"):
+        notes.append(
+            f"sparse3D mAA: ties broken by RMSE; {SPARSE3D_N_THRESHOLDS} log-spaced "
+            f"thresholds {GSD / SPARSE3D_TH_BETTER:g}-{GSD * SPARSE3D_TH_WORSE:g} m "
+            f"(GSD {GSD:g} m)."
+        )
+    if notes:
+        import textwrap
+
+        fig.text(
+            0.01, 0.08 / fig.get_figheight(),
+            textwrap.fill(" ".join(notes), width=int(fig_w * 17)),
+            color=text_secondary, fontsize=7.5, ha="left", va="bottom",
+        )
     fig.savefig(out_file, dpi=200, facecolor="white")
     fig.savefig(Path(out_file).with_suffix(".pdf"), facecolor="white")
     plt.close(fig)
