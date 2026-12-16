@@ -34,8 +34,34 @@ from deep_image_matching import logger, timer
 
 # Paths are resolved relative to this file, so the script can be launched from anywhere
 ROOT = Path(__file__).resolve().parent
-DATASET_DIR = ROOT / "Datasets" / "Cyprus" # "Cyprus" "Romania"
+DATASET_DIR = ROOT / "Datasets" / "Romania_synthetic" # "Cyprus" "Romania" "Cyprus_syntetic" "Romania_synthetic"
 IMAGE_DIR = DATASET_DIR / "images_full_selection"
+
+# Synthetic dataset (no images, built by make_synthetic_dataset.py):
+#   Datasets/<name>/cameras.yaml  perfect pinhole (cam0: intrinsics [f, cx, cy], width,
+#                                 height)
+#   Datasets/<name>/gt.txt        synthetic check points
+#   Datasets/<name>/markers.xml   their exact projections in the GT cameras
+#   results/<name>/ground_truth/gt_poses.txt   GT poses (copied from the real dataset)
+# With SYNTHETIC=True no matching is run: the "reconstruction" of each triplet is a COLMAP
+# model with the GT poses (+ optional noise) expressed in a random similarity frame
+# (random scale, rotation, translation, like an arbitrary SfM frame). The check points
+# are triangulated from markers.xml (+ optional pixel noise) and evaluated as usual.
+# The GT reconstruction step is skipped and the sparse3D metrics are not available.
+SYNTHETIC = True
+SYNTHETIC_PIXEL_NOISE_PX = 0.0  # std of the Gaussian noise added to the projections
+# Pose noise on each image of a synthetic triplet: [min, max] range. For every image and
+# every component a magnitude is drawn uniformly in [min, max] and a random sign (+/-)
+# is assigned. [0, 0] = no noise on that component.
+#   omega / phi / kappa: rotations about the camera x / y / z (optical) axis [deg]
+#   X / Y / Z: camera centre shift along the GT (world) axes [m]
+SYNTHETIC_OMEGA_NOISE_DEG = [0.1, 1.0]
+SYNTHETIC_PHI_NOISE_DEG = [0.1, 1.0]
+SYNTHETIC_KAPPA_NOISE_DEG = [0.1, 1.0]
+SYNTHETIC_X_NOISE_M = [0.05, 0.1]
+SYNTHETIC_Y_NOISE_M = [0.05, 0.1]
+SYNTHETIC_Z_NOISE_M = [0.05, 0.1]
+SYNTHETIC_SEED = 0
 
 PIPELINE = "superpoint+lightglue"
 STRATEGY = "bruteforce"
@@ -107,12 +133,19 @@ ALL_METRICS = (
 )
 
 
+SPARSE3D_METRICS = ("sparse3d_median", "sparse3d_rmse", "sparse3d_mAA")
+
+
 def _use(*codes) -> bool:
-    """True if at least one of the metric codes is selected in METRICS."""
+    """True if at least one of the metric codes is selected in METRICS.
+
+    The sparse3D metrics need the GT sparse reconstruction: never used with SYNTHETIC.
+    """
     unknown = set(METRICS) - set(ALL_METRICS)
     if unknown:
         raise ValueError(f"Unknown metric code(s) in METRICS: {sorted(unknown)}")
-    return any(c in METRICS for c in codes)
+    active = [m_ for m_ in METRICS if not (SYNTHETIC and m_ in SPARSE3D_METRICS)]
+    return any(c in active for c in codes)
 # sparse3D metric: GT sparse points (tie points) used as synthetic check points.
 # Kept if seen by >= SPARSE3D_MIN_TRACK cameras of the GT reconstruction (projection
 # inside the image) and mean reprojection error in the GT reconstruction
@@ -371,10 +404,13 @@ def _largest_model_dir(reconstruction_dir: Path) -> Path:
     """reconstruction/ may contain several models (0, 1, ...): pick the largest."""
     import pycolmap
 
+    def is_model(d: Path) -> bool:  # binary or text COLMAP model
+        return (d / "images.bin").exists() or (d / "images.txt").exists()
+
     reconstruction_dir = Path(reconstruction_dir)
-    if (reconstruction_dir / "images.bin").exists():
+    if is_model(reconstruction_dir):
         return reconstruction_dir
-    candidates = [d for d in reconstruction_dir.iterdir() if (d / "images.bin").exists()]
+    candidates = [d for d in reconstruction_dir.iterdir() if d.is_dir() and is_model(d)]
     if not candidates:
         raise FileNotFoundError(f"No COLMAP model found in {reconstruction_dir}")
     return max(candidates, key=lambda d: pycolmap.Reconstruction(d).num_reg_images())
@@ -935,6 +971,114 @@ def read_gt_outliers(gt_evaluation_file: Path = OUTPUT_DIR / "gt_evaluation.txt"
     return []
 
 
+def read_synthetic_camera() -> dict:
+    """Perfect pinhole of a synthetic dataset: cam0 of DATASET_DIR/cameras.yaml."""
+    import yaml
+
+    cfg = yaml.safe_load(open(DATASET_DIR / "cameras.yaml"))
+    cam = cfg["cam0"]
+    f, cx, cy = map(float, cam["intrinsics"])
+    return {"f": f, "cx": cx, "cy": cy, "width": int(cam["width"]), "height": int(cam["height"])}
+
+
+def synthetic_checkpoint_observations(out_file: Path = None) -> dict:
+    """SYNTHETIC: the observations are the exact projections in markers.xml."""
+    gt = read_points_txt(DATASET_DIR / "gt.txt")
+    markers = read_metashape_markers(DATASET_DIR / "markers.xml")
+    obs = {k: v for k, v in markers.items() if k in gt}
+    if out_file is not None:
+        Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+        with open(out_file, "w") as f:
+            f.write("#label,image,x,y,source\n")
+            for label, o in obs.items():
+                for name, (u, v) in sorted(o.items()):
+                    f.write(f"{label},{name},{u:.3f},{v:.3f},synthetic\n")
+    logger.info(
+        f"Synthetic check points: {len(obs)}, "
+        f"{sum(len(o) for o in obs.values())} exact projections"
+    )
+    return obs
+
+
+def _signed_uniform(rng: np.random.Generator, value_range) -> float:
+    """Magnitude uniform in [min, max] with a random sign; 0 if the range is [0, 0]."""
+    lo, hi = sorted(float(v) for v in value_range)
+    if hi <= 0:
+        return 0.0
+    return float(rng.uniform(lo, hi) * rng.choice([-1.0, 1.0]))
+
+
+def write_synthetic_triplet_model(idx: int, triplet: dict, model_dir: Path) -> None:
+    """SYNTHETIC: COLMAP text model of the triplet, standing in for DIM + SfM.
+
+    GT poses, perturbed per image with the SYNTHETIC_{OMEGA,PHI,KAPPA}_NOISE_DEG and
+    SYNTHETIC_{X,Y,Z}_NOISE_M ranges, expressed in a random similarity frame
+    X_model = s * R_s @ X_gt + t_s, so that the evaluation has to recover the frame
+    exactly as for a real reconstruction. Camera: the perfect pinhole of cameras.yaml.
+    No 3D points. The applied noise is written to <model_dir>/../../synthetic_noise.txt.
+    """
+    from scipy.spatial.transform import Rotation
+
+    cam = read_synthetic_camera()
+    gt_poses = read_gt_poses(GT_POSES_FILE)
+    by_stem = {Path(n).stem: n for n in gt_poses}
+    rng = np.random.default_rng(SYNTHETIC_SEED * 100003 + idx)
+
+    # Random similarity (arbitrary SfM frame)
+    s = float(np.exp(rng.uniform(np.log(0.2), np.log(5.0))))
+    R_s = Rotation.from_rotvec(rng.uniform(-np.pi, np.pi, 3)).as_matrix()
+    t_s = rng.normal(0, 10, 3)
+
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "cameras.txt").write_text(
+        f"1 SIMPLE_PINHOLE {cam['width']} {cam['height']} "
+        f"{cam['f']:.9f} {cam['cx']:.9f} {cam['cy']:.9f}\n"
+    )
+    lines = []
+    noise_lines = [
+        "# image omega_deg phi_deg kappa_deg dX_m dY_m dZ_m total_rot_deg total_shift_m\n"
+    ]
+    for i, stem in enumerate(triplet["images"], start=1):
+        pose = gt_poses[by_stem[stem]]
+        R_c, C = _rotmat_from_quat(pose["q"]), pose["C"].copy()
+        # Rotation noise about the camera axes: R_noisy = Rx(omega) Ry(phi) Rz(kappa) R_c
+        omega, phi, kappa = (
+            _signed_uniform(rng, r)
+            for r in (SYNTHETIC_OMEGA_NOISE_DEG, SYNTHETIC_PHI_NOISE_DEG, SYNTHETIC_KAPPA_NOISE_DEG)
+        )
+        dR = Rotation.from_euler("XYZ", [omega, phi, kappa], degrees=True)
+        R_c = dR.as_matrix() @ R_c
+        # Camera centre noise along the GT axes
+        dC = np.array(
+            [
+                _signed_uniform(rng, r)
+                for r in (SYNTHETIC_X_NOISE_M, SYNTHETIC_Y_NOISE_M, SYNTHETIC_Z_NOISE_M)
+            ]
+        )
+        C = C + dC
+        noise_lines.append(
+            f"{stem} {omega:.4f} {phi:.4f} {kappa:.4f} {dC[0]:.4f} {dC[1]:.4f} {dC[2]:.4f} "
+            f"{np.rad2deg(dR.magnitude()):.4f} {np.linalg.norm(dC):.4f}\n"
+        )
+        t_c = -R_c @ C
+        # Pose in the model frame (same algebra as write_gt_poses)
+        R_m = R_c @ R_s.T
+        t_m = s * t_c - R_m @ t_s
+        qx, qy, qz, qw = Rotation.from_matrix(R_m).as_quat()
+        lines.append(
+            f"{i} {qw:.12f} {qx:.12f} {qy:.12f} {qz:.12f} "
+            f"{t_m[0]:.9f} {t_m[1]:.9f} {t_m[2]:.9f} 1 {Path(by_stem[stem]).name}\n\n"
+        )
+    (model_dir / "images.txt").write_text("".join(lines))
+    (model_dir / "points3D.txt").write_text("")
+    (model_dir.parent.parent / "synthetic_noise.txt").write_text("".join(noise_lines))
+    logger.info(
+        f"Triplet {idx}: synthetic model (frame scale {s:.3f}) -> {model_dir}; "
+        f"pose noise per image:\n  " + "  ".join(noise_lines)
+    )
+
+
 def build_checkpoint_observations(out_file: Path = None) -> dict:
     """Check points image observations for the evaluation.
 
@@ -948,7 +1092,10 @@ def build_checkpoint_observations(out_file: Path = None) -> dict:
 
     Returns {label: {image_stem: (x, y)}}; also saved to out_file
     (label,image,x,y,source with source = manual | reprojected).
+    With SYNTHETIC the exact projections of markers.xml are used.
     """
+    if SYNTHETIC:
+        return synthetic_checkpoint_observations(out_file)
     gt = read_points_txt(DATASET_DIR / "gt.txt")
     triangulated = read_points_txt(OUTPUT_DIR / "triangulated_markers.txt")
     outliers = set(read_gt_outliers())
@@ -1088,24 +1235,43 @@ def select_triplets(observations: dict, out_file: Path) -> list:
     """Sample N_TRIPLETS covisible image triplets that see enough check points.
 
     Covisibility = number of GT sparse points whose track contains all three images.
+    SYNTHETIC: number of synthetic check points seen by all three images, with
+    MIN_TRIPLET_CHECKPOINTS as minimum (there is no sparse reconstruction).
     Returns a list of dicts {images, n_covisible, checkpoints}.
     """
     from collections import Counter
     from itertools import combinations
 
-    rec = _load_gt_model()
-    stem = {i: Path(im.name).stem for i, im in rec.images.items()}
-    covis = Counter()
-    for p in rec.points3D.values():
-        ids = sorted({e.image_id for e in p.track.elements})
-        for tr in combinations(ids, 3):
-            covis[tr] += 1
+    covis = Counter()  # (stem, stem, stem) -> covisibility
+    if SYNTHETIC:
+        stems = sorted(Path(n).stem for n in read_gt_poses(GT_POSES_FILE))
+        labels = list(observations)
+        vis = np.array([[s_ in observations[l_] for s_ in stems] for l_ in labels])
+        # only cameras that see something; vectorised over the third image
+        seen = np.flatnonzero(vis.any(axis=0))
+        vis_i = vis.astype(np.int32)
+        for ia, a in enumerate(seen):
+            for ib in range(ia + 1, len(seen)):
+                b = seen[ib]
+                rest = seen[ib + 1:]
+                n_all = (vis_i[:, a] * vis_i[:, b]) @ vis_i[:, rest]
+                for c, n_ in zip(rest[n_all > 0], n_all[n_all > 0]):
+                    covis[(stems[a], stems[b], stems[c])] = int(n_)
+        min_cov = MIN_TRIPLET_CHECKPOINTS
+    else:
+        rec = _load_gt_model()
+        stem = {i: Path(im.name).stem for i, im in rec.images.items()}
+        for p in rec.points3D.values():
+            ids = sorted({e.image_id for e in p.track.elements})
+            for tr in combinations(ids, 3):
+                covis[tuple(stem[i] for i in tr)] += 1
+        min_cov = MIN_TRIPLET_COVISIBLE
 
     covisible = []
-    for tr, n_cov in covis.items():
-        if n_cov < MIN_TRIPLET_COVISIBLE:
+    for names, n_cov in covis.items():
+        if n_cov < min_cov:
             continue
-        names = [stem[i] for i in tr]
+        names = list(names)
         cps = [
             label
             for label, o in observations.items()
@@ -1176,9 +1342,13 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
     # may have been resampled, e.g. after changing N_TRIPLETS)
     prev = {p.stem for p in img_dir.iterdir()} if img_dir.is_dir() else set()
     stale = prev != set(triplet["images"]) or not (run_dir / "reconstruction").is_dir()
-    if not RUN_EVAL_RECONSTRUCTION and stale:
+    if SYNTHETIC:
+        # No images: the triplet "reconstruction" is generated from the GT poses
+        # (cheap and deterministic, so it is always rewritten)
+        write_synthetic_triplet_model(idx, triplet, run_dir / "reconstruction" / "0")
+    elif not RUN_EVAL_RECONSTRUCTION and stale:
         logger.info(f"Triplet {idx}: no previous run on these images, running DIM")
-    if RUN_EVAL_RECONSTRUCTION or stale:
+    if not SYNTHETIC and (RUN_EVAL_RECONSTRUCTION or stale):
         # Images are symlinked, not copied
         img_dir.mkdir(parents=True, exist_ok=True)
         for f in img_dir.iterdir():
@@ -1254,11 +1424,21 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
 
     if not _use("checkpoint_rmse"):
         return result
+    cp_obs = {k: observations[k] for k in triplet["checkpoints"]}
+    if SYNTHETIC and SYNTHETIC_PIXEL_NOISE_PX > 0:
+        rng = np.random.default_rng(SYNTHETIC_SEED * 100003 + 50000 + idx)
+        cp_obs = {
+            k: {
+                n: tuple(np.asarray(uv) + rng.normal(0, SYNTHETIC_PIXEL_NOISE_PX, 2))
+                for n, uv in sorted(o.items())
+            }
+            for k, o in cp_obs.items()
+        }
     tri = triangulate_markers(
         markers_xml=None,
         reconstruction_dir=run_dir / "reconstruction",
         out_file=run_dir / "triangulated_markers.txt",
-        observations={k: observations[k] for k in triplet["checkpoints"]},
+        observations=cp_obs,
         kind="check points",
     )
     result["n_checkpoints"] = len(tri)
@@ -1272,7 +1452,8 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
         return result
     reproj = float(np.mean([r["mean_err"] for r in tri.values()]))
     result["checkpoint_reproj_px"] = reproj
-    if reproj > MAX_CHECKPOINT_REPROJ_PX:
+    # SYNTHETIC: large reprojection errors are the injected pose noise, not a failure
+    if reproj > MAX_CHECKPOINT_REPROJ_PX and not SYNTHETIC:
         logger.warning(
             f"Triplet {idx}: check points mean reprojection error {reproj:.1f} px "
             f"> {MAX_CHECKPOINT_REPROJ_PX} px: reconstruction flagged as degenerate"
@@ -1579,6 +1760,49 @@ def plot_triplet_cameras(triplets: list, gt_poses: dict, out_dir: Path) -> None:
     logger.info(f"Triplet camera plots -> {out_dir}")
 
 
+def metric_correlations(results: list, errors: list, accuracies: list) -> list:
+    """Spearman and Pearson correlation, across triplets, between every active 3D error
+    metric and every active mAA metric. Only triplets with both values finite are used.
+    Also written to EVAL_DIR/metric_correlations.txt and logged."""
+    from scipy.stats import pearsonr, spearmanr
+
+    out = []
+    for e_code, e_label, e_key, *_ in errors:
+        if not _use(e_code):
+            continue
+        for a_code, a_label, a_key, *_ in accuracies:
+            if not _use(a_code):
+                continue
+            pairs = np.array(
+                [
+                    (r.get(e_key), r.get(a_key))
+                    for r in results
+                    if r.get(e_key) is not None and r.get(a_key) is not None
+                ],
+                dtype=float,
+            ).reshape(-1, 2)
+            pairs = pairs[np.all(np.isfinite(pairs), axis=1)]
+            c = {"error_label": e_label, "acc_label": a_label, "n": len(pairs),
+                 "spearman": np.nan, "spearman_p": np.nan, "pearson": np.nan,
+                 "pearson_p": np.nan}
+            if len(pairs) >= 3 and np.ptp(pairs[:, 0]) > 0 and np.ptp(pairs[:, 1]) > 0:
+                s = spearmanr(pairs[:, 0], pairs[:, 1])
+                p = pearsonr(pairs[:, 0], pairs[:, 1])
+                c.update(spearman=float(s[0]), spearman_p=float(s[1]),
+                         pearson=float(p[0]), pearson_p=float(p[1]))
+            out.append(c)
+    if out:
+        txt = ["# error_metric | mAA_metric | n | spearman_rho | spearman_p | pearson_r | pearson_p"]
+        for c in out:
+            txt.append(
+                f"{c['error_label']} | {c['acc_label']} | {c['n']} | {c['spearman']:.4f} | "
+                f"{c['spearman_p']:.3g} | {c['pearson']:.4f} | {c['pearson_p']:.3g}"
+            )
+        (EVAL_DIR / "metric_correlations.txt").write_text("\n".join(txt) + "\n")
+        logger.info("Metric correlations (across triplets):\n  " + "\n  ".join(txt))
+    return out
+
+
 def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
     """Metric values per triplet (x = triplet, one line per metric).
 
@@ -1665,6 +1889,24 @@ def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
             ax.spines[side].set_color("#9c9c9c")
         ax.tick_params(colors=text_secondary)
         ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), frameon=False, fontsize=9)
+
+    # Correlation between each 3D error metric and each mAA metric across triplets
+    corr = metric_correlations(results, errors, accuracies)
+    if corr:
+        lines = ["Correlation across triplets", "Spearman ρ / Pearson r (n)"]
+        for c in corr:
+            lines.append(f"{c['error_label']} vs {c['acc_label']}:")
+            if c["n"] < 3 or not np.isfinite(c["spearman"]):
+                lines.append(f"   n/a (n={c['n']}, constant values)")
+            else:
+                lines.append(
+                    f"   ρ={c['spearman']:+.2f} (p={c['spearman_p']:.2g}) "
+                    f"r={c['pearson']:+.2f}  (n={c['n']})"
+                )
+        lines.append("ρ ≈ -1: lower error ↔ higher mAA")
+        axes[-1].text(1.01, 0.0, "\n".join(lines), transform=axes[-1].transAxes,
+                      ha="left", va="bottom", fontsize=8, color=text_primary,
+                      family="DejaVu Sans Mono", linespacing=1.3)
 
     labels = []
     for r in results:
@@ -1868,7 +2110,16 @@ def plot_ranking(results: list, out_file: Path) -> None:
 
 
 if __name__ == "__main__":
-    if RUN_GT_RECONSTRUCTION:
+    if SYNTHETIC:
+        # No images and no GT reconstruction: gt_poses.txt is given
+        if not GT_POSES_FILE.exists():
+            raise FileNotFoundError(
+                f"{GT_POSES_FILE} not found: run make_synthetic_dataset.py first."
+            )
+        logger.info(f"SYNTHETIC dataset {DATASET_DIR.name}: using {GT_POSES_FILE}")
+        if any(m_ in METRICS for m_ in SPARSE3D_METRICS):
+            logger.warning("SYNTHETIC: sparse3D metrics need a GT sparse cloud, skipped")
+    elif RUN_GT_RECONSTRUCTION:
         extract_features()
         build_ground_truth()
     elif GT_POSES_FILE.exists():
