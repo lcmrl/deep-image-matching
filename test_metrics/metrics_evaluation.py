@@ -118,6 +118,7 @@ MAX_CHECKPOINT_REPROJ_PX = 5.0
 #   "pose_mAA"         IMC 2023 mAA, rotation + translation
 #   "pose_mAA_q"       IMC 2023 mAA, rotation only
 #   "pose_mAA_t"       IMC 2023 mAA, translation only
+#   "horn_mAA"         IMC 2024/25 camera-centre mAA (Horn registration, imc_notebooks/metric_horn.py)
 # Without "checkpoint_rmse"/"checkpoint_median", triplets are selected by covisibility only.
 METRICS = [
     "checkpoint_rmse",
@@ -128,10 +129,11 @@ METRICS = [
     "pose_mAA",
     "pose_mAA_q",
     "pose_mAA_t",
+    "horn_mAA",
 ]
 ALL_METRICS = (
     "checkpoint_rmse", "checkpoint_median", "sparse3d_median", "sparse3d_rmse",
-    "sparse3d_mAA", "pose_mAA", "pose_mAA_q", "pose_mAA_t",
+    "sparse3d_mAA", "pose_mAA", "pose_mAA_q", "pose_mAA_t", "horn_mAA",
 )
 
 
@@ -159,6 +161,21 @@ SPARSE3D_MAX_REPROJ_PX = 1.0
 # IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
 # Translation thresholds are in GT units (metres, from gt_poses.txt).
 ROT_THRESHOLDS_DEG = [0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]
+# IMC 2024/2025 camera-centre metric (imc_notebooks/metric_horn.py), per triplet: the
+# predicted camera centres are registered to the GT ones with Horn's similarity in a
+# RANSAC over camera triplets (one best model per threshold); for each threshold th_i
+#   acc_i = max(0, #cameras with centre error < th_i - HORN_TO_DEC) / (3 - HORN_TO_DEC)
+# and horn_mAA is the mean of acc_i over the thresholds (the first HORN_SKIP_THRESHOLDS
+# skipped). IMC uses to_dec=3 on whole scenes; with 3 cameras per triplet that gives
+# 0/0, so HORN_TO_DEC must be < 3 here (0 = every camera counts).
+# With only 3 cameras the similarity (7 dof) leaves 2 dof of residual: the metric
+# measures how much the triangle of camera centres is deformed (camera rotations are
+# not used).
+HORN_THRESHOLDS_M = [0.02, 0.05, 0.10, 0.20, 0.50, 1.00, 2.00]
+HORN_SKIP_THRESHOLDS = 0  # IMC default: 2
+HORN_TO_DEC = 0  # IMC default: 3 (not usable on triplets)
+HORN_INL_CF = 0  # IMC default
+HORN_STRICT_CF = -1  # IMC default
 TRANS_THRESHOLDS_M = [0.02, 0.05, 0.10, 0.20, 0.50, 1.00, 2.00]
 # sparse3D mAA: mean, over SPARSE3D_N_THRESHOLDS log-spaced thresholds in
 # [GSD / SPARSE3D_TH_BETTER, GSD * SPARSE3D_TH_WORSE], of the fraction of sparse3D
@@ -954,6 +971,40 @@ def triplet_pose_errors(result: dict, gt_poses: dict) -> list:
     return errors
 
 
+def triplet_horn_mAA(result: dict, gt_poses: dict) -> dict | None:
+    """IMC 2024/2025 camera-centre mAA of a triplet (imc_notebooks/metric_horn.py).
+
+    Unregistered images count as failed cameras (NaN centres, as in IMC).
+    Returns {"mAA", "err" (camera x threshold), "mean_err", "images"} or None.
+    """
+    import sys
+
+    sys.path.insert(0, str(ROOT / "imc_notebooks"))
+    from metric_horn import mAA_on_cameras, register_by_Horn
+
+    if HORN_TO_DEC >= 3:
+        raise ValueError("HORN_TO_DEC must be < 3 on triplets (3 cameras)")
+    gt_c = {Path(n).stem: p["C"] for n, p in gt_poses.items()}
+    pred = result.get("poses", {})
+    images = [im for im in sorted(result["images"]) if im in gt_c]
+    if len(images) < 3:
+        return None
+    g = np.array([gt_c[im] for im in images]).T  # 3 x n
+    u = np.array([
+        -pred[im][0].T @ pred[im][1] if im in pred else np.full(3, np.nan)
+        for im in images
+    ]).T
+    ths = np.asarray(HORN_THRESHOLDS_M, dtype=float)
+    if np.isfinite(u).all(axis=0).sum() < 3:
+        return {"mAA": 0.0, "err": np.full((len(images), len(ths)), np.inf),
+                "mean_err": np.inf, "images": images}
+    model = register_by_Horn(u, g, ths, HORN_INL_CF, HORN_STRICT_CF)
+    err = np.full((len(images), len(ths)), np.inf)
+    err[model["valid_cams"]] = model["err"]
+    m = float(mAA_on_cameras(err, ths, len(images), HORN_SKIP_THRESHOLDS, HORN_TO_DEC))
+    return {"mAA": m, "err": err, "mean_err": float(np.mean(err[:, -1])), "images": images}
+
+
 # ---------------------------------------------------------------------------
 # Evaluation on image triplets
 # ---------------------------------------------------------------------------
@@ -1553,6 +1604,31 @@ def run_evaluation() -> list:
             f"mAA_q={np.mean(acc_q):.4f}, mAA_t={np.mean(acc_t):.4f} -> {pose_file}"
         )
 
+    # IMC 2024/2025 camera-centre (Horn) metric
+    if _use("horn_mAA"):
+        horn_file = EVAL_DIR / "horn_errors.txt"
+        with open(horn_file, "w") as f:
+            f.write(
+                "# IMC 2024/25 camera-centre errors [m] after Horn registration, one model "
+                "per threshold; thresholds [m]: "
+                + " ".join(f"{t:g}" for t in HORN_THRESHOLDS_M)
+                + f"; skip {HORN_SKIP_THRESHOLDS}, to_dec {HORN_TO_DEC}\n"
+            )
+            f.write("#triplet,image," + ",".join(f"err_th{t:g}" for t in HORN_THRESHOLDS_M) + "\n")
+            for r in results:
+                h = triplet_horn_mAA(r, gt_poses)
+                if h is None:
+                    continue
+                r["horn_mAA"], r["horn_mean_err"] = h["mAA"], h["mean_err"]
+                for im, e in zip(h["images"], h["err"]):
+                    f.write(f"{r['triplet']:02d},{im}," + ",".join(f"{v:.6f}" for v in e) + "\n")
+        vals = [r["horn_mAA"] for r in results if "horn_mAA" in r]
+        if vals:
+            logger.info(
+                f"IMC 2024/25 camera-centre (Horn) mAA on {len(vals)} triplets: "
+                f"mean {np.mean(vals):.4f} -> {horn_file}"
+            )
+
     summary = EVAL_DIR / "evaluation_summary.txt"
     with open(summary, "w") as f:
         f.write(
@@ -1573,7 +1649,7 @@ def run_evaluation() -> list:
         f.write(
             "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
             "scale,rmse_x,rmse_y,rmse_z,rmse_3d,median_3d,n_sparse3d,sparse3d_median_3d,sparse3d_rmse_x,"
-            "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,sparse3d_mAA,mAA_q,mAA_t,mAA,status\n"
+            "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,sparse3d_mAA,mAA_q,mAA_t,mAA,horn_mAA,status\n"
         )
         for r in results:
             if "rmse_3d" in r:
@@ -1601,7 +1677,8 @@ def run_evaluation() -> list:
             f.write(
                 f"{r['triplet']:02d},{','.join(r['images'])},"
                 f"{r.get('n_registered', '')},{r.get('n_checkpoints', '')},"
-                f"{'' if rp is None else f'{rp:.3f}'},{m},{sp},{pm},{r['status']}\n"
+                f"{'' if rp is None else f'{rp:.3f}'},{m},{sp},{pm},"
+                f"{'' if 'horn_mAA' not in r else format(r['horn_mAA'], '.3f')},{r['status']}\n"
             )
         ok = [r["rmse_3d"] for r in results if r["status"] == "ok" and "rmse_3d" in r]
         n_ok = sum(r["status"] == "ok" for r in results)
@@ -1842,6 +1919,7 @@ def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
         ("pose_mAA", "mAA rot. + transl.", "mAA", "#ec4647", "o"),
         ("pose_mAA_q", "mAA rotation", "mAA_q", "#f2a600", "^"),
         ("pose_mAA_t", "mAA translation", "mAA_t", "#008a17", "s"),
+        ("horn_mAA", "mAA camera centres (Horn)", "horn_mAA", "#00b894", "D"),
     ]
     panels = [
         (title, [m_ for m_ in group if _use(m_[0])], log)
@@ -1909,16 +1987,23 @@ def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
     # Correlation between each 3D error metric and each mAA metric across triplets
     corr = metric_correlations(results, errors, accuracies)
     if corr:
-        lines = ["Correlation across triplets", "Spearman ρ / Pearson r (n)"]
-        for c in corr:
-            lines.append(f"{c['error_label']} vs {c['acc_label']}:")
+        short = {"RMSE 3D check points": "RMSE", "median 3D check points": "median",
+                 "median 3D sparse3D": "med sp3D", "RMSE 3D sparse3D": "RMSE sp3D",
+                 "mAA rot. + transl.": "mAA", "mAA rotation": "mAA rot",
+                 "mAA translation": "mAA transl", "mAA camera centres (Horn)": "mAA Horn",
+                 "mAA sparse3D": "mAA sp3D"}
+        n_txt = ", ".join(sorted({str(c["n"]) for c in corr}))
+        labs = [f"{short.get(c['error_label'], c['error_label'])} vs "
+                f"{short.get(c['acc_label'], c['acc_label'])}" for c in corr]
+        wl = max(len(l_) for l_ in labs) + 1
+        lines = [f"Correlation across triplets (n={n_txt})",
+                 f"{'':<{wl}}{'Spearman ρ':>10} {'p':>6} {'Pearson r':>10}"]
+        for lab, c in zip(labs, corr):
             if c["n"] < 3 or not np.isfinite(c["spearman"]):
-                lines.append(f"   n/a (n={c['n']}, constant values)")
+                lines.append(f"{lab:<{wl}}{'n/a':>10}")
             else:
-                lines.append(
-                    f"   ρ={c['spearman']:+.2f} (p={c['spearman_p']:.2g}) "
-                    f"r={c['pearson']:+.2f}  (n={c['n']})"
-                )
+                lines.append(f"{lab:<{wl}}{c['spearman']:>+10.2f} {c['spearman_p']:>6.2g} "
+                             f"{c['pearson']:>+10.2f}")
         lines.append("ρ ≈ -1: lower error ↔ higher mAA")
     else:
         lines = []
@@ -2007,6 +2092,8 @@ def plot_ranking(results: list, out_file: Path) -> None:
          lambda r: (-r.get("mAA_q", -INF), get(r, "mean_err_q"))),
         ("pose_mAA_t", "mAA\ntranslation",
          lambda r: (-r.get("mAA_t", -INF), get(r, "mean_err_t"))),
+        ("horn_mAA", "mAA camera\ncentres (Horn)",
+         lambda r: (-r.get("horn_mAA", -INF), get(r, "horn_mean_err"))),
     ]
     # Hide RMSE check points when no triplet has it (e.g. check points too sparse)
     has_cp_rmse = any("rmse_3d" in r for r in rs)
@@ -2056,6 +2143,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
         ("pose_mAA", "mAA\nrot. + transl.", lambda r: fmt(r, "mAA", ".3f")),
         ("pose_mAA_q", "mAA\nrotation", lambda r: fmt(r, "mAA_q", ".3f")),
         ("pose_mAA_t", "mAA\ntranslation", lambda r: fmt(r, "mAA_t", ".3f")),
+        ("horn_mAA", "mAA\nHorn", lambda r: fmt(r, "horn_mAA", ".3f")),
     ]
     table = [
         (title, val)
@@ -2130,6 +2218,12 @@ def plot_ranking(results: list, out_file: Path) -> None:
         notes.append(
             "Pose mAA ties broken by mean pair error (rotation for mAA rotation, "
             "translation for mAA translation, rotation then translation for mAA)."
+        )
+    if _use("horn_mAA"):
+        notes.append(
+            "mAA Horn (IMC 2024/25 camera centres): ties broken by mean camera-centre "
+            f"error; thresholds {', '.join(f'{t:g}' for t in HORN_THRESHOLDS_M)} m, "
+            f"to_dec {HORN_TO_DEC}, skip {HORN_SKIP_THRESHOLDS}."
         )
     if _use("sparse3d_mAA"):
         notes.append(
