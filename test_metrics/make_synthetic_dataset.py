@@ -2,13 +2,13 @@
 
 From the source dataset (default: Cyprus) it takes
   - the ground-truth camera poses (results/<source>/ground_truth/gt_poses.txt),
-  - the focal length and image size of the GT reconstruction,
-  - the centre of the real check points (Datasets/<source>/gt.txt),
+  - the focal length, image size and sparse point cloud of the GT reconstruction,
 and writes (no images):
   Datasets/<target>/cameras.yaml   perfect pinhole (SIMPLE_PINHOLE, principal point at
                                    the image centre, no distortion)
-  Datasets/<target>/gt.txt         GRID points filling a cube centred on the scene
-                                   (cube corners included, equispaced inside)
+  Datasets/<target>/gt.txt         ~N_POINTS check points equally distributed inside the
+                                   ellipsoid fitted (RANSAC) to the GT sparse cloud; if the
+                                   ellipsoid is almost flat, inside its 2D ellipse
   Datasets/<target>/markers.xml    exact projections of the gt.txt points in every GT
                                    camera (in front of the camera and inside the image),
                                    Metashape markers format
@@ -26,21 +26,21 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
-# Per source dataset:
-#   target      name of the synthetic dataset
-#   points      real check points file whose centroid is the cube centre; it must be in
-#               the same frame as gt_poses.txt (Romania: gt.txt was shifted by the user,
-#               "gt (copy).txt" has the original coordinates used for gt_poses.txt)
-#   cube_side   side of the cube of synthetic check points [m] (~40% of the scene)
-SOURCES = {
-    "Cyprus": {"target": "Cyprus_syntetic", "points": "gt.txt", "cube_side": 6.0},
-    "Romania": {"target": "Romania_synthetic", "points": "gt (copy).txt", "cube_side": 60.0},
-}
+SOURCES = {"Cyprus": "Cyprus_synthetic", "Romania": "Romania_synthetic"}  # source -> target
 SOURCE = sys.argv[1] if len(sys.argv) > 1 else "Cyprus"
-TARGET = SOURCES[SOURCE]["target"]
-POINTS_FILE = SOURCES[SOURCE]["points"]
-CUBE_SIDE_M = SOURCES[SOURCE]["cube_side"]
-GRID = (5, 5, 4)  # points along X, Y, Z (5 * 5 * 4 = 100); grid spans the whole cube
+TARGET = SOURCES[SOURCE]
+
+# Check points: ellipsoid fitted to the GT sparse cloud (moved to the gt_poses.txt frame)
+N_POINTS = 100  # (approximate) number of check points
+SPARSE_MIN_TRACK = 3  # sparse points used for the fit: track length >= this
+SPARSE_MAX_REPROJ_PX = 2.0  # ... and reprojection error <= this
+RANSAC_ITERS = 500  # random minimal samples
+RANSAC_SAMPLE = 10  # points per sample (>= 4 for a 3D covariance)
+RANSAC_INLIER_CHI2 = 7.81  # chi2(3 dof, 95%): Mahalanobis^2 threshold for inliers
+ELLIPSOID_COVERAGE = 0.95  # ellipsoid size: contains this fraction of the inliers
+FLAT_RATIO = 0.15  # smallest / middle semi-axis below this -> 2D ellipse
+MIN_VIEWS = 3  # check points projecting in fewer GT cameras are dropped
+SEED = 0
 
 
 def read_points(path: Path) -> dict:
@@ -70,7 +70,7 @@ def read_poses(path: Path) -> dict:
 
 
 def source_camera():
-    """Focal (mean of fx, fy), width, height of the source GT reconstruction."""
+    """Focal (mean of fx, fy), width, height and the source GT reconstruction."""
     import pycolmap
 
     rec_dirs = sorted((ROOT / "results" / SOURCE / "ground_truth").glob("*/reconstruction/*"))
@@ -83,7 +83,148 @@ def source_camera():
         f = p[0]
     else:
         f = (p[0] + p[1]) / 2
-    return float(f), int(cam.width), int(cam.height)
+    return float(f), int(cam.width), int(cam.height), rec
+
+
+def umeyama(src: np.ndarray, dst: np.ndarray):
+    """Similarity dst ~ s * R @ src + t (least squares)."""
+    mu_s, mu_d = src.mean(0), dst.mean(0)
+    A, B = src - mu_s, dst - mu_d
+    U, D, Vt = np.linalg.svd(B.T @ A / len(src))
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        S[2, 2] = -1
+    R = U @ S @ Vt
+    s = np.trace(np.diag(D) @ S) / A.var(0).sum()
+    return s, R, mu_d - s * R @ mu_s
+
+
+def gt_sparse_cloud(rec, poses: dict) -> np.ndarray:
+    """GT sparse points (filtered) in the gt_poses.txt frame. The COLMAP -> GT
+    similarity is estimated from the camera centres (same images)."""
+    src, dst = [], []
+    for im in rec.images.values():
+        if im.name in poses and im.has_pose:
+            src.append(np.asarray(im.projection_center()))
+            dst.append(poses[im.name][1])
+    s, R, t = umeyama(np.array(src), np.array(dst))
+    res = np.linalg.norm((s * (R @ np.array(src).T)).T + t - np.array(dst), axis=1)
+    print(f"COLMAP -> GT frame: scale {s:.4f}, camera centre residual RMS "
+          f"{np.sqrt(np.mean(res**2)):.4f} m ({len(src)} cameras)")
+    P = np.array([
+        p.xyz for p in rec.points3D.values()
+        if p.track.length() >= SPARSE_MIN_TRACK and p.error <= SPARSE_MAX_REPROJ_PX
+    ])
+    return (s * (R @ P.T)).T + t
+
+
+def ransac_ellipsoid(P: np.ndarray, rng):
+    """Robust ellipsoid of a point cloud.
+
+    RANSAC: random samples of RANSAC_SAMPLE points give a hypothesis (mean, covariance);
+    the covariance is rescaled so that the median Mahalanobis^2 of all points equals
+    the chi2(3) median (fair comparison between hypotheses) and the hypothesis with
+    most inliers (Mahalanobis^2 <= RANSAC_INLIER_CHI2) wins. The ellipsoid is then
+    refined on the inliers (a few iterations). Returns centre, axes (columns, sorted
+    by decreasing size), semi-axes, inlier mask.
+    """
+    chi2_median = 2.366  # chi2(3 dof) median
+
+    def maha2(mu, cov):
+        d = P - mu
+        return np.einsum("ij,jk,ik->i", d, np.linalg.inv(cov), d)
+
+    best, best_n = None, -1
+    for _ in range(RANSAC_ITERS):
+        S = P[rng.choice(len(P), RANSAC_SAMPLE, replace=False)]
+        mu, cov = S.mean(0), np.cov(S.T)
+        if np.linalg.cond(cov) > 1e8:
+            continue
+        d2 = maha2(mu, cov)
+        d2 *= chi2_median / np.median(d2)
+        n = int((d2 <= RANSAC_INLIER_CHI2).sum())
+        if n > best_n:
+            best, best_n = d2 <= RANSAC_INLIER_CHI2, n
+    inl = best
+    for _ in range(10):  # refinement on the inliers
+        mu, cov = P[inl].mean(0), np.cov(P[inl].T)
+        d2 = maha2(mu, cov)
+        d2 *= chi2_median / np.median(d2[inl])
+        new = d2 <= RANSAC_INLIER_CHI2
+        if np.array_equal(new, inl):
+            break
+        inl = new
+    mu, cov = P[inl].mean(0), np.cov(P[inl].T)
+    evals, evecs = np.linalg.eigh(cov)
+    order = np.argsort(evals)[::-1]
+    evals, evecs = evals[order], evecs[:, order]
+    # size: the ellipsoid contains ELLIPSOID_COVERAGE of the inliers
+    k = np.sqrt(np.quantile(maha2(mu, cov)[inl], ELLIPSOID_COVERAGE))
+    return mu, evecs, k * np.sqrt(evals), inl
+
+
+def plot_checkpoints(cloud, inl, centre, axes, semi, grid, cam_centres, out_file):
+    """Check points, ellipse(s), sparse cloud and cameras in the ellipsoid axes frame:
+    plane of axes 1-2 (left) and 1-3 (right)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    to_local = lambda X: (X - centre) @ axes
+    L, G, Cc = to_local(cloud), to_local(grid), to_local(cam_centres)
+    sub = np.random.default_rng(0).choice(len(L), min(len(L), 20000), replace=False)
+    t = np.linspace(0, 2 * np.pi, 200)
+    fig, axs = plt.subplots(1, 2, figsize=(14, 6))
+    for ax, (i, j) in zip(axs, [(0, 1), (0, 2)]):
+        ax.scatter(L[sub][inl[sub], i], L[sub][inl[sub], j], s=1, c="#b0b0b0",
+                   label="sparse cloud (RANSAC inliers)", rasterized=True)
+        ax.scatter(L[sub][~inl[sub], i], L[sub][~inl[sub], j], s=1, c="#f4a3a3",
+                   label="sparse cloud (outliers)", rasterized=True)
+        ax.plot(semi[i] * np.cos(t), semi[j] * np.sin(t), c="#191919", lw=1.5,
+                label="fitted ellipsoid")
+        ax.scatter(Cc[:, i], Cc[:, j], s=14, marker="^", c="#191919", label="GT cameras")
+        ax.scatter(G[:, i], G[:, j], s=28, c="#257de0", edgecolors="white", lw=0.8,
+                   label="synthetic check points", zorder=5)
+        ax.set_xlabel(f"ellipsoid axis {i + 1} [m]")
+        ax.set_ylabel(f"ellipsoid axis {j + 1} [m]")
+        # view: ellipsoid + cameras (+15%), far outliers are clipped
+        ref = np.vstack([Cc[:, [i, j]], [[-semi[i], -semi[j]], [semi[i], semi[j]]]])
+        lo, hi = ref.min(0), ref.max(0)
+        pad = 0.15 * (hi - lo).max()
+        ax.set_xlim(lo[0] - pad, hi[0] + pad)
+        ax.set_ylim(lo[1] - pad, hi[1] + pad)
+        ax.set_aspect("equal", adjustable="box")
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axs[0].legend(loc="upper left", bbox_to_anchor=(0, -0.12), ncol=3, frameon=False,
+                  fontsize=9, markerscale=2)
+    fig.suptitle(f"{TARGET}: {len(grid)} check points, semi-axes "
+                 f"{np.round(semi, 2)} m", x=0.01, ha="left", fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out_file, dpi=150, facecolor="white")
+    plt.close(fig)
+
+
+def grid_in_unit_ball(n: int, dim: int) -> np.ndarray:
+    """Regular grid (spacing chosen by bisection) inside the unit ball/disk of `dim`
+    dimensions, with about n points. Mapped by an affine transform, the points stay
+    equally distributed inside an ellipsoid/ellipse."""
+    def grid(spacing):
+        m = int(np.floor(1 / spacing))
+        ax = np.arange(-m, m + 1) * spacing
+        g = np.stack(np.meshgrid(*[ax] * dim, indexing="ij"), -1).reshape(-1, dim)
+        return g[np.linalg.norm(g, axis=1) <= 1 + 1e-9]
+
+    lo, hi = 1e-3, 2.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if len(grid(mid)) > n:
+            lo = mid
+        else:
+            hi = mid
+    cands = [grid(lo), grid(hi)]
+    return min(cands, key=lambda g: abs(len(g) - n))
 
 
 def main():
@@ -93,7 +234,7 @@ def main():
     dst_gt.mkdir(parents=True, exist_ok=True)
 
     # Camera: perfect pinhole with the source focal length
-    f, w, h = source_camera()
+    f, w, h, rec = source_camera()
     cx, cy = w / 2, h / 2
     (dst_ds / "cameras.yaml").write_text(
         f"# Synthetic dataset generated by make_synthetic_dataset.py from {SOURCE}\n"
@@ -117,27 +258,50 @@ def main():
     shutil.copy(src_gt / "gt_poses.txt", dst_gt / "gt_poses.txt")
     poses = read_poses(dst_gt / "gt_poses.txt")
 
-    # Check points: regular grid filling a cube centred on the real check points
-    centre = np.mean(list(read_points(src_ds / POINTS_FILE).values()), axis=0)
-    axes = [np.linspace(-CUBE_SIDE_M / 2, CUBE_SIDE_M / 2, n) for n in GRID]
-    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3) + centre
-    labels = [str(i + 1) for i in range(len(grid))]
-    with open(dst_ds / "gt.txt", "w") as fo:
-        for lab, X in zip(labels, grid):
-            fo.write(f"{lab},{X[0]:.6f},{X[1]:.6f},{X[2]:.6f}\n")
+    # Check points: equally distributed inside the RANSAC ellipsoid of the sparse cloud
+    rng = np.random.default_rng(SEED)
+    cloud = gt_sparse_cloud(rec, poses)
+    centre, axes, semi, inl = ransac_ellipsoid(cloud, rng)
+    flat = semi[2] / semi[1] < FLAT_RATIO
+    dim = 2 if flat else 3
+    print(f"sparse cloud: {len(cloud)} points, RANSAC inliers {inl.sum()} "
+          f"({100 * inl.mean():.1f}%)")
+    print(f"ellipsoid: centre {np.round(centre, 3)}, semi-axes {np.round(semi, 3)} m, "
+          f"smallest/middle {semi[2] / semi[1]:.3f} -> "
+          f"{'2D ellipse (flat)' if flat else '3D ellipsoid'}")
 
-    # Exact projections (perfect pinhole) in every GT camera
-    names = sorted(poses)
-    proj = {}  # (label, camera index) -> (x, y)
-    for ci, name in enumerate(names):
-        R, C = poses[name]
-        Xc = (R @ (grid - C).T).T
-        for lab, (x, y, z) in zip(labels, Xc):
+    def visible(X):
+        """(camera index, u, v) of the exact projections of X in the GT cameras."""
+        out = []
+        for ci, name in enumerate(names):
+            R, C = poses[name]
+            x, y, z = R @ (X - C)
             if z <= 0:
                 continue
             u, v = f * x / z + cx, f * y / z + cy
             if 0 <= u < w and 0 <= v < h:
-                proj[(lab, ci)] = (u, v)
+                out.append((ci, u, v))
+        return out
+
+    names = sorted(poses)
+    unit = grid_in_unit_ball(N_POINTS, dim)
+    grid = centre + (unit * semi[:dim]) @ axes[:, :dim].T
+    obs = [visible(X) for X in grid]
+    keep = [i for i, o in enumerate(obs) if len(o) >= MIN_VIEWS]
+    print(f"check points: {len(grid)} sampled, {len(grid) - len(keep)} dropped "
+          f"(seen by < {MIN_VIEWS} cameras) -> {len(keep)}")
+    grid = grid[keep]
+    labels = [str(i + 1) for i in range(len(grid))]
+    proj = {(lab, ci): (u, v) for lab, k_ in zip(labels, keep) for ci, u, v in obs[k_]}
+    with open(dst_ds / "gt.txt", "w") as fo:
+        for lab, X in zip(labels, grid):
+            fo.write(f"{lab},{X[0]:.6f},{X[1]:.6f},{X[2]:.6f}\n")
+    plot_checkpoints(cloud, inl, centre, axes, semi, grid,
+                     np.array([poses[n][1] for n in names]),
+                     dst_gt / "synthetic_checkpoints.png")
+    np.savetxt(dst_gt / "sparse_cloud_gt_frame.txt",
+               np.column_stack([cloud, inl.astype(int)]), fmt="%.4f %.4f %.4f %d",
+               header="X Y Z ransac_inlier (GT sparse cloud in the gt_poses.txt frame)")
 
     # markers.xml (Metashape layout, as read by read_metashape_markers)
     doc = ET.Element("document", version="2.0.0")
@@ -167,7 +331,6 @@ def main():
     per_point = np.array([sum((lab, ci) in proj for ci in range(len(names))) for lab in labels])
     per_cam = np.array([sum((lab, ci) in proj for lab in labels) for ci in range(len(names))])
     print(f"camera: SIMPLE_PINHOLE f={f:.3f} cx={cx} cy={cy} ({w}x{h})")
-    print(f"cube: centre {np.round(centre, 3)}, side {CUBE_SIDE_M} m, grid {GRID} -> {len(grid)} points")
     print(f"projections: {len(proj)} | cameras per point min/median/max "
           f"{per_point.min()}/{int(np.median(per_point))}/{per_point.max()} | "
           f"points per camera min/median/max {per_cam.min()}/{int(np.median(per_cam))}/{per_cam.max()}")

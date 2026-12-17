@@ -34,7 +34,7 @@ from deep_image_matching import logger, timer
 
 # Paths are resolved relative to this file, so the script can be launched from anywhere
 ROOT = Path(__file__).resolve().parent
-DATASET_DIR = ROOT / "Datasets" / "Romania_synthetic" # "Cyprus" "Romania" "Cyprus_syntetic" "Romania_synthetic"
+DATASET_DIR = ROOT / "Datasets" / "Romania_synthetic" # "Cyprus" "Romania" "Cyprus_synthetic" "Romania_synthetic"
 IMAGE_DIR = DATASET_DIR / "images_full_selection"
 
 # Synthetic dataset (no images, built by make_synthetic_dataset.py):
@@ -55,12 +55,12 @@ SYNTHETIC_PIXEL_NOISE_PX = 0.0  # std of the Gaussian noise added to the project
 # is assigned. [0, 0] = no noise on that component.
 #   omega / phi / kappa: rotations about the camera x / y / z (optical) axis [deg]
 #   X / Y / Z: camera centre shift along the GT (world) axes [m]
-SYNTHETIC_OMEGA_NOISE_DEG = [0.1, 1.0]
-SYNTHETIC_PHI_NOISE_DEG = [0.1, 1.0]
-SYNTHETIC_KAPPA_NOISE_DEG = [0.1, 1.0]
-SYNTHETIC_X_NOISE_M = [0.05, 0.1]
-SYNTHETIC_Y_NOISE_M = [0.05, 0.1]
-SYNTHETIC_Z_NOISE_M = [0.05, 0.1]
+SYNTHETIC_OMEGA_NOISE_DEG = [0.01, 0.5]
+SYNTHETIC_PHI_NOISE_DEG = [0.01, 0.5]
+SYNTHETIC_KAPPA_NOISE_DEG = [0.01, 0.5]
+SYNTHETIC_X_NOISE_M = [0.01, 0.1]
+SYNTHETIC_Y_NOISE_M = [0.01, 0.1]
+SYNTHETIC_Z_NOISE_M = [0.01, 0.1]
 SYNTHETIC_SEED = 0
 
 PIPELINE = "superpoint+lightglue"
@@ -111,15 +111,17 @@ RUN_EVAL_RECONSTRUCTION = True
 MAX_CHECKPOINT_REPROJ_PX = 5.0
 # Metrics to compute (and show in the summary / ranking plot). Available codes:
 #   "checkpoint_rmse"  RMSE 3D on the real check points (markers.xml + gt.txt)
+#   "checkpoint_median" median 3D error on the real check points
 #   "sparse3d_median"  median 3D residual on the GT sparse points (sparse3D)
 #   "sparse3d_rmse"    RMSE 3D on the GT sparse points (sparse3D)
 #   "sparse3d_mAA"     mAA of the sparse3D residuals (thresholds from GSD)
 #   "pose_mAA"         IMC 2023 mAA, rotation + translation
 #   "pose_mAA_q"       IMC 2023 mAA, rotation only
 #   "pose_mAA_t"       IMC 2023 mAA, translation only
-# Without "checkpoint_rmse", triplets are selected by covisibility only.
+# Without "checkpoint_rmse"/"checkpoint_median", triplets are selected by covisibility only.
 METRICS = [
     "checkpoint_rmse",
+    "checkpoint_median",
     #"sparse3d_median",
     #"sparse3d_rmse",
     #"sparse3d_mAA",
@@ -128,12 +130,13 @@ METRICS = [
     "pose_mAA_t",
 ]
 ALL_METRICS = (
-    "checkpoint_rmse", "sparse3d_median", "sparse3d_rmse", "sparse3d_mAA",
-    "pose_mAA", "pose_mAA_q", "pose_mAA_t",
+    "checkpoint_rmse", "checkpoint_median", "sparse3d_median", "sparse3d_rmse",
+    "sparse3d_mAA", "pose_mAA", "pose_mAA_q", "pose_mAA_t",
 )
 
 
 SPARSE3D_METRICS = ("sparse3d_median", "sparse3d_rmse", "sparse3d_mAA")
+CHECKPOINT_METRICS = ("checkpoint_rmse", "checkpoint_median")
 
 
 def _use(*codes) -> bool:
@@ -156,7 +159,7 @@ SPARSE3D_MAX_REPROJ_PX = 1.0
 # IMC 2023 pose metric: thresholds are paired (th_q[i], th_t[i]) as in compute_mAA.
 # Translation thresholds are in GT units (metres, from gt_poses.txt).
 ROT_THRESHOLDS_DEG = [0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]
-TRANS_THRESHOLDS_M = [0.005, 0.01, 0.02, 0.05, 0.10, 0.20, 0.50]
+TRANS_THRESHOLDS_M = [0.02, 0.05, 0.10, 0.20, 0.50, 1.00, 2.00]
 # sparse3D mAA: mean, over SPARSE3D_N_THRESHOLDS log-spaced thresholds in
 # [GSD / SPARSE3D_TH_BETTER, GSD * SPARSE3D_TH_WORSE], of the fraction of sparse3D
 # points with 3D residual below the threshold (residuals after the least-squares
@@ -668,6 +671,7 @@ def evaluate_against_gt(
     dist = np.linalg.norm(res, axis=1)
     rmse_xyz = np.sqrt((res[inliers] ** 2).mean(0))
     rmse_3d = float(np.sqrt((dist[inliers] ** 2).mean()))
+    median_3d = float(np.median(dist[inliers]))
 
     method = f"RANSAC (threshold {threshold})" if robust else "least squares"
     out_file = Path(out_file)
@@ -685,6 +689,7 @@ def evaluate_against_gt(
             f"# RMSE X,Y,Z (inliers): {rmse_xyz[0]:.6f},{rmse_xyz[1]:.6f},{rmse_xyz[2]:.6f}\n"
         )
         f.write(f"# RMSE 3D (inliers): {rmse_3d:.6f}\n")
+        f.write(f"# median 3D error (inliers): {median_3d:.6f}\n")
         f.write(
             f"# RMSE 3D least squares on all points (no outlier rejection): {rmse_ls:.6f}\n"
         )
@@ -704,7 +709,8 @@ def evaluate_against_gt(
     logger.info(
         f"Similarity [{method}] on {int(inliers.sum())}/{len(labels)} points: "
         f"scale={s:.6f}, RMSE X={rmse_xyz[0]:.4f} Y={rmse_xyz[1]:.4f} "
-        f"Z={rmse_xyz[2]:.4f} 3D={rmse_3d:.4f} (all-points LS: {rmse_ls:.4f}) "
+        f"Z={rmse_xyz[2]:.4f} 3D={rmse_3d:.4f} median 3D={median_3d:.4f} "
+        f"(all-points LS: {rmse_ls:.4f}) "
         f"-> {out_file}"
     )
     return {
@@ -717,6 +723,7 @@ def evaluate_against_gt(
         "residuals": res,
         "rmse_xyz": rmse_xyz,
         "rmse_3d": rmse_3d,
+        "median_3d": median_3d,
         "rmse_3d_all_ls": rmse_ls,
     }
 
@@ -1278,7 +1285,7 @@ def select_triplets(observations: dict, out_file: Path) -> list:
             if sum(n in o for n in names) >= MIN_CHECKPOINT_VIEWS
         ]
         covisible.append({"images": sorted(names), "n_covisible": n_cov, "checkpoints": cps})
-    min_cp = MIN_TRIPLET_CHECKPOINTS if _use("checkpoint_rmse") else 0
+    min_cp = MIN_TRIPLET_CHECKPOINTS if _use(*CHECKPOINT_METRICS) else 0
     candidates = [c for c in covisible if len(c["checkpoints"]) >= min_cp]
     logger.info(
         f"Valid triplets: {len(candidates)} (covisible: {len(covisible)}, with >= "
@@ -1422,7 +1429,7 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
             result["sparse3d_median_3d"] = float(np.median(result["sparse3d_dist"]))
             result["sparse3d_mAA"], _ = sparse3d_mAA(result["sparse3d_dist"])
 
-    if not _use("checkpoint_rmse"):
+    if not _use(*CHECKPOINT_METRICS):
         return result
     cp_obs = {k: observations[k] for k in triplet["checkpoints"]}
     if SYNTHETIC and SYNTHETIC_PIXEL_NOISE_PX > 0:
@@ -1472,6 +1479,7 @@ def run_triplet(idx: int, triplet: dict, observations: dict, sparse3d: tuple = N
         "scale": ev["scale"],
         "rmse_xyz": ev["rmse_xyz"],
         "rmse_3d": ev["rmse_3d"],
+        "median_3d": ev["median_3d"],
     }
 
 
@@ -1494,7 +1502,8 @@ def run_evaluation() -> list:
 
     triplets_file = EVAL_DIR / "triplets.txt"
     triplets = None
-    if not RUN_EVAL_RECONSTRUCTION and triplets_file.exists():
+    # SYNTHETIC: always resampled (cheap, and the check points may have been regenerated)
+    if not SYNTHETIC and not RUN_EVAL_RECONSTRUCTION and triplets_file.exists():
         triplets = read_triplets(triplets_file)
         if len(triplets) == N_TRIPLETS:
             logger.info(f"Reusing {len(triplets)} triplets from {triplets_file}")
@@ -1563,17 +1572,17 @@ def run_evaluation() -> list:
         )
         f.write(
             "#triplet,img1,img2,img3,n_registered,n_checkpoints,checkpoint_reproj_px,"
-            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,n_sparse3d,sparse3d_median_3d,sparse3d_rmse_x,"
+            "scale,rmse_x,rmse_y,rmse_z,rmse_3d,median_3d,n_sparse3d,sparse3d_median_3d,sparse3d_rmse_x,"
             "sparse3d_rmse_y,sparse3d_rmse_z,sparse3d_rmse_3d,sparse3d_mAA,mAA_q,mAA_t,mAA,status\n"
         )
         for r in results:
             if "rmse_3d" in r:
                 m = (
                     f"{r['scale']:.6f},{r['rmse_xyz'][0]:.6f},{r['rmse_xyz'][1]:.6f},"
-                    f"{r['rmse_xyz'][2]:.6f},{r['rmse_3d']:.6f}"
+                    f"{r['rmse_xyz'][2]:.6f},{r['rmse_3d']:.6f},{r['median_3d']:.6f}"
                 )
             else:
-                m = ",,,,"
+                m = ",,,,,"
             if "sparse3d_rmse_3d" in r:
                 sx = r["sparse3d_rmse_xyz"]
                 sp = (
@@ -1601,6 +1610,12 @@ def run_evaluation() -> list:
             f.write(
                 f"# RMSE 3D on 'ok' triplets: mean {np.mean(ok):.6f}, "
                 f"median {np.median(ok):.6f}, max {np.max(ok):.6f}\n"
+            )
+        ok_cm = [r["median_3d"] for r in results if r["status"] == "ok" and "median_3d" in r]
+        if ok_cm:
+            f.write(
+                f"# check points median 3D error on 'ok' triplets: mean {np.mean(ok_cm):.6f}, "
+                f"median {np.median(ok_cm):.6f}, max {np.max(ok_cm):.6f}\n"
             )
         ok_sp = [
             r["sparse3d_rmse_3d"]
@@ -1818,6 +1833,7 @@ def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
     # (code, label, result key, colour, marker) - colour follows the metric
     errors = [
         ("checkpoint_rmse", "RMSE 3D check points", "rmse_3d", "#257de0", "o"),
+        ("checkpoint_median", "median 3D check points", "median_3d", "#ee7fac", "D"),
         ("sparse3d_median", "median 3D sparse3D", "sparse3d_median_3d", "#00b894", "s"),
         ("sparse3d_rmse", "RMSE 3D sparse3D", "sparse3d_rmse_3d", "#f47230", "D"),
     ]
@@ -1904,6 +1920,30 @@ def plot_metrics_by_triplet(results: list, out_file: Path) -> None:
                     f"r={c['pearson']:+.2f}  (n={c['n']})"
                 )
         lines.append("ρ ≈ -1: lower error ↔ higher mAA")
+    else:
+        lines = []
+
+    # SYNTHETIC: noise settings of the run (top panel, below the legend)
+    if SYNTHETIC:
+        rng_txt = lambda r: f"[{r[0]:g}, {r[1]:g}]"
+        noise = [
+            "Synthetic noise per image",
+            "(uniform in range, random sign)",
+            f"omega {rng_txt(SYNTHETIC_OMEGA_NOISE_DEG)} deg",
+            f"phi   {rng_txt(SYNTHETIC_PHI_NOISE_DEG)} deg",
+            f"kappa {rng_txt(SYNTHETIC_KAPPA_NOISE_DEG)} deg",
+            f"X     {rng_txt(SYNTHETIC_X_NOISE_M)} m",
+            f"Y     {rng_txt(SYNTHETIC_Y_NOISE_M)} m",
+            f"Z     {rng_txt(SYNTHETIC_Z_NOISE_M)} m",
+            f"pixel σ {SYNTHETIC_PIXEL_NOISE_PX:g} px",
+        ]
+        if len(axes) > 1:
+            axes[0].text(1.01, 0.0, "\n".join(noise), transform=axes[0].transAxes,
+                         ha="left", va="bottom", fontsize=8, color=text_primary,
+                         family="DejaVu Sans Mono", linespacing=1.3)
+        else:
+            lines = noise + [""] + lines
+    if lines:
         axes[-1].text(1.01, 0.0, "\n".join(lines), transform=axes[-1].transAxes,
                       ha="left", va="bottom", fontsize=8, color=text_primary,
                       family="DejaVu Sans Mono", linespacing=1.3)
@@ -1955,6 +1995,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
     # (metric code, column title, sort key per triplet: smaller = better)
     metrics = [
         ("checkpoint_rmse", "RMSE 3D\ncheck points", lambda r: (get(r, "rmse_3d"),)),
+        ("checkpoint_median", "median 3D\ncheck points", lambda r: (get(r, "median_3d"),)),
         ("sparse3d_median", "median 3D\nsparse3D",
          lambda r: (get(r, "sparse3d_median_3d"),)),
         ("sparse3d_rmse", "RMSE 3D\nsparse3D", lambda r: (get(r, "sparse3d_rmse_3d"),)),
@@ -1972,7 +2013,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
     metrics = [
         (title, key)
         for code, title, key in metrics
-        if _use(code) and (code != "checkpoint_rmse" or has_cp_rmse)
+        if _use(code) and (code not in CHECKPOINT_METRICS or has_cp_rmse)
     ]
     if not metrics:
         logger.warning("No metric to plot: ranking plot skipped")
@@ -2003,8 +2044,9 @@ def plot_ranking(results: list, out_file: Path) -> None:
         return "-" if v is None or not np.isfinite(v) else format(v, f)
 
     table = [
-        ("checkpoint_rmse", "check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
+        (CHECKPOINT_METRICS, "check\npoints", lambda r: str(r.get("n_checkpoints", "-"))),
         ("checkpoint_rmse", "RMSE 3D\n[m]", lambda r: fmt(r, "rmse_3d", ".4f")),
+        ("checkpoint_median", "median 3D\n[m]", lambda r: fmt(r, "median_3d", ".4f")),
         (("sparse3d_median", "sparse3d_rmse", "sparse3d_mAA"), "sparse3D\npoints",
          lambda r: str(r.get("n_sparse3d", "-"))),
         ("sparse3d_median", "sparse3D\nmedian [m]",
@@ -2019,7 +2061,7 @@ def plot_ranking(results: list, out_file: Path) -> None:
         (title, val)
         for code, title, val in table
         if _use(*([code] if isinstance(code, str) else code))
-        and not (title == "RMSE 3D\n[m]" and not has_cp_rmse)
+        and not (title in ("RMSE 3D\n[m]", "median 3D\n[m]") and not has_cp_rmse)
     ]
 
     # Figure width follows the number of columns (~1.5 in per data unit)
